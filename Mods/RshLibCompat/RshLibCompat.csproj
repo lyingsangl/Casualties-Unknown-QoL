@@ -6,6 +6,7 @@
     <RootNamespace>RshLibCompat</RootNamespace>
     <LangVersion>latest</LangVersion>
     <Version>6.2.0</Version>
+    <GameDir>D:\Steam\steamapps\common\Casualties Unknown</GameDir>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>

@@ -11,6 +11,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
+using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
 
@@ -25,7 +26,7 @@ namespace RshLib
         public Action<GameObject, string> onSpawn;
     }
 
-    [BepInPlugin("com.rushellxyz.rshlib", "RshLib (compat)", "6.2.0")]
+    [BepInPlugin("com.rushellxyz.rshlib", "RshLib (compat)", "6.9.6")]
     public class Plugin : BaseUnityPlugin
     {
         /// <summary>保持原名，供其它 mod 直接读取</summary>
@@ -40,39 +41,227 @@ namespace RshLib
         /// <summary>自定义物品在掉落池里的权重倍数（1 = 与其他物品相同）</summary>
         internal static int PoolWeight = 4;
 
+        /// <summary>开火诊断日志（配置项）</summary>
+        internal static bool DiagFire;
+
         public static void RegisterItem(string itemId, RshItem rshItem)
         {
             if (string.IsNullOrEmpty(itemId) || rshItem == null) return;
             itemRegistry[itemId] = rshItem;
 
-            // 直接写进游戏的物品表，供 UI/合成表使用
+            // CUCoreLib 注册不依赖游戏的物品表，必须无条件先做：
+            // 读档时 CUCoreLib 要靠 RegisteredItems 解析自定义物品 id。
             try
             {
-                var dict = GlobalItems();
-                if (dict != null && rshItem.info != null)
+                if (rshItem.info != null)
                 {
-                    dict[itemId] = rshItem.info;
-                    EnsureGunTag(rshItem.info);      // 补上原版枪械的 "gun" 标签
-                    RegisterViaCucore(itemId, rshItem);   // 同时向 CUCoreLib 登记，获得掉落池注入
+                    EnsureGunTag(rshItem.info);
+                    RegisterViaCucore(itemId, rshItem);
                 }
             }
-            catch (Exception e) { Log?.LogWarning("注入物品失败 " + itemId + ": " + e.Message); }
+            catch (Exception e) { Log?.LogWarning("CUCoreLib 登记失败 " + itemId + ": " + e.Message); }
+
+            // 直接写进游戏的物品表（此时 Item.GlobalItems 可能还是 null，需要重试）
+            TryInjectIntoGlobalItems(itemId, rshItem);
+            if (!InjectRealTemplate(itemId))
+                MarkAsGunInCucore(itemId);
 
             SchedulePoolRebuild();
             Log?.LogInfo("[RshLib] 注册物品: " + itemId);
         }
 
+        private static System.Reflection.FieldInfo _registeredItemsField;
+        private static Type _gunPropsType;
+
+        /// <summary>
+        /// CUCoreLib 的 ChooseTemplateId 只有在 CustomItemInfo.Gun 非空时才用 pistol 模板，
+        /// 否则退回 bandage（没有 GunScript）。这里给枪补上 Gun 标记。
+        /// </summary>
+        private static void MarkAsGunInCucore(string id)
+        {
+            try
+            {
+                if (_registeredItemsField == null)
+                {
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        Type t = null;
+                        try { t = asm.GetType("CUCoreLib.Registries.ItemRegistry"); } catch { }
+                        if (t == null) continue;
+                        _registeredItemsField = t.GetField("RegisteredItems",
+                            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+                        try
+                        {
+                            foreach (var tt in asm.GetTypes())
+                                if (tt != null && tt.Name == "GunProperties") { _gunPropsType = tt; break; }
+                        }
+                        catch { }
+                        if (_registeredItemsField != null) break;
+                    }
+                }
+                if (_registeredItemsField?.GetValue(null) is not System.Collections.IDictionary dict) return;
+                if (!dict.Contains(id)) return;
+
+                var info = dict[id];
+                if (info == null) return;
+
+                var gunField = info.GetType().GetField("Gun", BindingFlags.Public | BindingFlags.Instance);
+                if (gunField == null) return;
+                if (gunField.GetValue(info) != null) return;
+
+                var t2 = gunField.FieldType;
+                if (t2 == null) return;
+                gunField.SetValue(info, Activator.CreateInstance(t2));
+                Log?.LogInfo("[RshLib] 已标记为枪械（CUCoreLib 将使用 pistol 模板）: " + id);
+            }
+            catch (Exception e) { Log?.LogWarning("[RshLib] 标记枪械失败 " + id + ": " + e.Message); }
+        }
+
+        private static System.Reflection.FieldInfo _templateCacheField;
+        private static bool _templateCacheTried;
+
+        /// <summary>
+        /// CUCoreLib 读档时用自己按 base 物品克隆的模板实例化物品，
+        /// 该模板缺少枪械组件。这里直接用 baseItem 克隆出真实预制体塞进它的模板缓存。
+        /// 注意：不能用 Utils.Create（它依赖 Item.GlobalItems，读档时还没建好）。
+        /// </summary>
+        internal static bool InjectRealTemplate(string id)
+        {
+            try
+            {
+                if (!_templateCacheTried)
+                {
+                    _templateCacheTried = true;
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        Type[] types;
+                        try { types = asm.GetTypes(); }
+                        catch { continue; }
+                        foreach (var t in types)
+                        {
+                            if (t == null || t.Name != "CustomInstantiate") continue;
+                            _templateCacheField = t.GetField("_templateCache",
+                                BindingFlags.NonPublic | BindingFlags.Static);
+                            if (_templateCacheField != null)
+                            {
+                                Log?.LogInfo("[RshLib] 已接入 CUCoreLib 模板缓存: " + t.FullName);
+                                break;
+                            }
+                        }
+                        if (_templateCacheField != null) break;
+                    }
+                }
+                if (_templateCacheField == null) return false;
+
+                if (_templateCacheField.GetValue(null) is not Dictionary<string, GameObject> cache)
+                    return false;
+                if (cache.ContainsKey(id)) return true;
+
+                if (!itemRegistry.TryGetValue(id, out var item) || item == null) return false;
+
+                string baseId = string.IsNullOrEmpty(item.baseItem) ? "shotgun" : item.baseItem;
+                var prefab = Resources.Load<GameObject>(baseId);
+                if (prefab == null) return false;
+
+                var go = UnityEngine.Object.Instantiate(prefab);
+                go.name = id;
+                go.SetActive(false);
+                UnityEngine.Object.DontDestroyOnLoad(go);
+                go.transform.position = new Vector3(0f, -10000f, 0f);   // 模板对象放到视野外
+
+                var sr = go.GetComponent<SpriteRenderer>();
+                if (sr != null && item.sprite != null) sr.sprite = item.sprite;
+
+                try { item.onSpawn?.Invoke(go, id); } catch { }
+
+                // onSpawn 会把对象重新激活并挪回原位，这里再收一次：
+                // 否则模板会以"飘在场景里的枪"形式出现（教程关尤其明显）
+                go.SetActive(false);
+                go.transform.position = new Vector3(0f, -10000f, 0f);
+
+                cache[id] = go;
+                Log?.LogInfo("[RshLib] 模板已替换为真实预制体: " + id + "（base=" + baseId + "）");
+                return true;
+            }
+            catch (Exception e)
+            {
+                Log?.LogWarning("[RshLib] 注入模板失败 " + id + ": " + e.Message);
+                return false;
+            }
+        }
+
+        /// <summary>物品表可能晚于插件加载建立，注入失败时排队重试</summary>
+        private static readonly List<(string id, RshItem item)> _pendingInject =
+            new List<(string, RshItem)>();
+        private static readonly List<string> _pendingTemplate = new List<string>();
+
+        private static void TryInjectIntoGlobalItems(string itemId, RshItem rshItem)
+        {
+            try
+            {
+                var dict = GlobalItems();
+                if (dict != null)
+                {
+                    if (rshItem.info != null) dict[itemId] = rshItem.info;
+                    return;
+                }
+            }
+            catch { }
+
+            if (!_pendingInject.Exists(x => x.id == itemId))
+                _pendingInject.Add((itemId, rshItem));
+        }
+
+        private static IEnumerator FlushPendingInject()
+        {
+            for (int i = 0; i < 120 && _pendingInject.Count > 0; i++)
+            {
+                yield return new WaitForSecondsRealtime(1f);
+                try
+                {
+                    var dict = GlobalItems();
+                    if (dict == null) continue;
+                    for (int k = _pendingInject.Count - 1; k >= 0; k--)
+                    {
+                        var (id, it) = _pendingInject[k];
+                        if (it?.info != null) dict[id] = it.info;
+                        _pendingInject.RemoveAt(k);
+                    }
+                    for (int k = _pendingTemplate.Count - 1; k >= 0; k--)
+                        if (InjectRealTemplate(_pendingTemplate[k])) _pendingTemplate.RemoveAt(k);
+
+                    if (_pendingInject.Count == 0 && _pendingTemplate.Count == 0)
+                        Log?.LogInfo("[RshLib] 物品表与模板缓存已全部就绪");
+                }
+                catch { }
+            }
+        }
+
+        internal static ConfigEntry<bool> PerfProbe;
+
         private void Awake()
         {
             Log = Logger;
+            PerfProbe = Config.Bind("诊断", "FrameProbe", false,
+                "每 5 秒输出一次 FPS / 平均帧 / 最差帧 / 内存。排查卡顿时打开，平时关闭。");
             try
             {
                 GunStockChance = Config.Bind("商人", "GunStockChance", 0.3f,
                     "每个商人上架 mod 枪的概率（0~1）").Value;
+                DiagFire = Config.Bind("调试", "LogFire", false,
+                    "开火时打印弹药类型/伤害/弹丸数（用于确认读档后枪械参数是否正确）").Value;
+
                 GunStockMax = Config.Bind("商人", "GunStockMax", 1,
                     "单个商人最多上架几把 mod 枪").Value;
             }
             catch { }
+            StartCoroutine(FlushPendingInject());
+
+            try { gameObject.AddComponent<ItemTrackerTick>(); } catch { }
+            try { gameObject.AddComponent<WorldSnapshotTick>(); } catch { }
+            // 帧时间探针默认关闭：诊断时再开，避免长期刷日志
+            if (PerfProbe.Value) { try { gameObject.AddComponent<FrameTimeProbe>(); } catch { } }
+
             // MuzzleSync 已停用：barrel 字段直接指向火光节点后不再需要每帧遍历（性能）
             try
             {
@@ -81,7 +270,8 @@ namespace RshLib
                 var patches = new[]
                 {
                     typeof(UtilsCreatePatch), typeof(ItemSetupPatch), typeof(SpawnAutofillPatch),
-                    typeof(LootPoolRebuildPatch), typeof(TraderStockPatch), typeof(GunSetupPatch), typeof(GunFirePatch)
+                    typeof(LootPoolRebuildPatch), typeof(TraderStockPatch), typeof(GunSetupPatch), typeof(GunFirePatch),
+                    typeof(TemplatePatch), typeof(InstantiateReturnTrace), typeof(RichModifierGuard), typeof(MpRollbackSeedPatch), typeof(FreshRunSeedResetPatch), typeof(SlotDeleteCleanupPatch), typeof(SaveSnapshotOnSavePatch), typeof(TalkerNreGuard), typeof(AutoChargerTalkerBodyFix)
                 };
                 foreach (var pt in patches)
                 {
@@ -718,6 +908,21 @@ namespace RshLib
                 if (__instance == null) return;
                 var t = __instance.GetType();
 
+                // 开火诊断：确认读档后的枪用的是哪种弹药与弹丸数
+                try
+                {
+                    if (Plugin.DiagFire)
+                    {
+                        var ammo = t.GetField("ammoType")?.GetValue(__instance);
+                        var dmg = t.GetField("damage")?.GetValue(__instance);
+                        var pellets = t.GetField("pellets")?.GetValue(__instance);
+                        var item = (__instance as Component)?.GetComponent<Item>();
+                        Plugin.Log?.LogInfo("[开火] " + (item != null ? item.id : "?") +
+                            " ammoType=" + ammo + " damage=" + dmg + " pellets=" + pellets);
+                    }
+                }
+                catch { }
+
                 var barrel = t.GetField("barrel")?.GetValue(__instance) as Transform;
                 var mp = t.GetField("muzzleParticle")?.GetValue(__instance) as Component;
                 if (barrel == null || mp == null) return;
@@ -743,6 +948,24 @@ namespace RshLib
             return t?.GetMethod("Start", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
         }
 
+        private static Type _gunType;
+        private static bool _gunTypeTried;
+        private static FieldInfo _idField;
+
+        internal static Type GunTypeCached()
+        {
+            if (!_gunTypeTried) { _gunTypeTried = true; _gunType = AccessTools.TypeByName("GunScript"); }
+            return _gunType;
+        }
+
+        internal static string ItemId(Component item)
+        {
+            if (_idField == null)
+                _idField = item.GetType().GetField("id",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            return _idField?.GetValue(item) as string;
+        }
+
         [HarmonyPostfix]
         private static void Postfix(object __instance)
         {
@@ -751,7 +974,9 @@ namespace RshLib
                 var item = __instance as Component;
                 if (item == null) return;
 
-                var gunType = AccessTools.TypeByName("GunScript");
+                // 这一层挂在 Item.Start 上，每发子弹的弹壳都会走一遍。
+                // AccessTools.TypeByName 要遍历所有程序集，绝对不能每次现查。
+                var gunType = GunTypeCached();
                 if (gunType == null) return;
 
                 // —— 对所有枪械统一修基准点（含原版枪）——
@@ -762,8 +987,7 @@ namespace RshLib
                     BarrelFix.Apply(item.gameObject, gunType);
                 }
 
-                var idf = item.GetType().GetField("id", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var id = idf?.GetValue(item) as string;
+                var id = ItemId(item);
                 if (string.IsNullOrEmpty(id)) return;
                 if (!Plugin.itemRegistry.TryGetValue(id, out var rsh) || rsh?.onSpawn == null) return;
 
@@ -830,6 +1054,81 @@ namespace RshLib
             return m;
         }
 
+        /// <summary>按 itemRegistry 里的定义克隆出自定义物品（含 onSpawn 与耐久修正）</summary>
+        internal static GameObject BuildCustomItem(string id, Vector2 pos, float rot)
+        {
+            var parts = id.Split('$');
+            var key = parts[0];
+            if (!Plugin.itemRegistry.TryGetValue(key, out var item) || item == null) return null;
+
+            var prefab = Resources.Load(string.IsNullOrEmpty(item.baseItem) ? "geofruit" : item.baseItem) as GameObject;
+            if (prefab == null) return null;
+
+            var go = UnityEngine.Object.Instantiate(prefab, pos, Quaternion.Euler(0f, 0f, rot)) as GameObject;
+            if (go == null) return null;
+
+            var sr0 = go.GetComponent<SpriteRenderer>();
+            if (sr0 != null && item.sprite != null) sr0.sprite = item.sprite;
+
+            var it0 = go.GetComponent<Item>();
+            if (it0 != null) it0.id = key;
+            go.name = key;
+
+            if (item.onSpawn != null) item.onSpawn(go, parts.Length > 1 ? parts[1] : "");
+
+            var gt0 = AccessTools.TypeByName("GunScript");
+            if (gt0 != null) BarrelFix.Apply(go, gt0);
+
+            var it3 = go.GetComponent<Item>();
+            if (it3 != null && it3.condition <= 0.001f) it3.SetCondition(1f);
+
+            return go;
+        }
+
+        /// <summary>本帧已创建过的对象，用于压掉重复创建（同帧同 id 只允许一个）</summary>
+        private static readonly Dictionary<string, GameObject> _sameFrame =
+            new Dictionary<string, GameObject>(StringComparer.OrdinalIgnoreCase);
+        private static int _sameFrameNo = -1;
+
+        internal static bool AlreadyMadeThisFrame(string key, out GameObject go)
+        {
+            go = null;
+            if (_sameFrameNo != Time.frameCount) { _sameFrame.Clear(); _sameFrameNo = Time.frameCount; }
+            if (_sameFrame.TryGetValue(key, out var made) && made != null) { go = made; return true; }
+            return false;
+        }
+
+        internal static void RememberThisFrame(string key, GameObject go)
+        {
+            if (_sameFrameNo != Time.frameCount) { _sameFrame.Clear(); _sameFrameNo = Time.frameCount; }
+            _sameFrame[key] = go;
+        }
+
+        /// <summary>调用栈里是否出现过某个方法/类型名</summary>
+        internal static bool StackHas(string needle)
+        {
+            try
+            {
+                var st = new System.Diagnostics.StackTrace(2, false);
+                for (int i = 0; i < st.FrameCount; i++)
+                {
+                    var m = st.GetFrame(i)?.GetMethod();
+                    if (m == null) continue;
+                    if (m.Name != null && m.Name.Contains(needle)) return true;
+                    var t = m.DeclaringType;
+                    if (t != null && t.Name != null && t.Name.Contains(needle)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>
+        /// 必须抢在 CUCoreLib 的 CreateItemFallback 之前执行：
+        /// 它 patch 的也是 Utils.Create，而 Harmony 里一个 Prefix 返回 false 只跳过原方法，
+        /// 不会阻止其他 Prefix —— 两边各建一个，就成了「刷一把出两把」。
+        /// </summary>
+        [HarmonyPriority(Priority.First)]
         private static bool Prefix(string id, Vector2 pos, float rot, ref GameObject __result)
         {
             try
@@ -841,6 +1140,13 @@ namespace RshLib
 
                 // 不是我们的物品 → 交还原版，避免破坏 UI/其它 mod
                 if (!Plugin.itemRegistry.TryGetValue(key, out var item) || item == null) return true;
+
+                // 本帧已经为同一个 id 建过 → 直接复用，不再建第二个
+                if (AlreadyMadeThisFrame(key, out var made))
+                {
+                    __result = made;
+                    return false;
+                }
 
                 var prefab = Resources.Load(string.IsNullOrEmpty(item.baseItem) ? "geofruit" : item.baseItem);
                 if (prefab == null) return true;
@@ -871,6 +1177,16 @@ namespace RshLib
                     Plugin.Log?.LogInfo("[RshLib] 物品耐久为 0，已置 100%: " + key);
                 }
 
+                // 初始化/扫描图标这类调用只是借实例读数据，不该落在世界原点
+                if (pos.sqrMagnitude < 0.01f && (StackHas("Init") || StackHas("ScanMissingIcons")))
+                {
+                    go.SetActive(false);
+                    go.transform.position = new Vector3(0f, -10000f, 0f);
+                    Plugin.Log?.LogInfo("[追踪] 原点临时实例已移出视野: " + key + " #" + go.GetInstanceID());
+                }
+
+                RememberThisFrame(key, go);
+                ItemTracker.OnCreated(go, "Utils.Create");
                 __result = go;
                 return false;
             }
@@ -879,6 +1195,110 @@ namespace RshLib
                 Plugin.Log?.LogWarning("创建自定义物品失败 " + id + ": " + e.Message);
                 return true;   // 出了任何问题都退回复原版行为
             }
+        }
+    }
+
+    /// <summary>
+    /// 压住 CUCoreLib 的重复创建。
+    /// 它的 UtilsCreatePatches.CreateItemFallback 也挂在 Utils.Create 上，
+    /// 而 Harmony 里前缀返回 false 只跳过原方法、不会阻止其它前缀，
+    /// 于是同一次调用会被建出两个物品（刷一把出两把）。
+    /// 这里在它执行前看一眼：本帧同 id 已经建过就直接复用，跳过它。
+    /// </summary>
+    // 注意：本补丁未注册进 patches 列表。
+    // 去重已由 UtilsCreatePatch 与 InstantiateReturnTrace 覆盖，
+    // 这里保持关闭，避免与 CUCoreLib 的 fallback 互相干扰。
+    [HarmonyPatch]
+    internal static class CucoreFallbackSkip
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("UtilsCreatePatches");
+                return t != null ? AccessTools.Method(t, "CreateItemFallback") : null;
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPriority(Priority.First)]
+        private static bool Prefix(string id, ref GameObject __result)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(id)) return true;
+                var key = id.Split('$')[0];
+                if (UtilsCreatePatch.AlreadyMadeThisFrame(key, out var made))
+                {
+                    __result = made;
+                    return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// CUCoreLib 读档时会调用 GetOrCreateTemplate(id) 生成模板。
+    /// 它自己按 base 物品克隆，缺少枪械组件；这里直接返回我们构建的真实对象。
+    /// </summary>
+    internal static class TemplatePatch
+    {
+        /// <summary>
+        /// 同一个 id 只构建一次模板。以前每次 GetOrCreateTemplate 都新建一个，
+        /// 取图标、读档各调一次 —— 每次都会留下一个 DontDestroyOnLoad 的幽灵物品。
+        /// </summary>
+        private static readonly Dictionary<string, GameObject> _cache =
+            new Dictionary<string, GameObject>(StringComparer.OrdinalIgnoreCase);
+
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type[] types;
+                try { types = asm.GetTypes(); } catch { continue; }
+                foreach (var t in types)
+                {
+                    if (t == null || t.Name != "CustomInstantiate") continue;
+                    var m = t.GetMethod("GetOrCreateTemplate",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                        null, new[] { typeof(string) }, null);
+                    if (m != null) return m;
+                }
+            }
+            return null;
+        }
+
+        private static bool Prefix(string id, ref GameObject __result)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(id)) return true;
+                if (!Plugin.itemRegistry.ContainsKey(id)) return true;
+
+                if (_cache.TryGetValue(id, out var cached) && cached != null)
+                {
+                    __result = cached;
+                    return false;
+                }
+
+                var go = UtilsCreatePatch.BuildCustomItem(id, Vector2.zero, 0f);
+                if (go == null) return true;
+
+                go.SetActive(false);
+                UnityEngine.Object.DontDestroyOnLoad(go);
+                go.transform.position = new Vector3(0f, -10000f, 0f);
+                ItemTracker.OnCreated(go, "GetOrCreateTemplate");
+                _cache[id] = go;
+                __result = go;
+
+                Plugin.Log?.LogInfo("[RshLib] 读档模板由 RshLib 提供: " + id);
+                return false;
+            }
+            catch { return true; }
         }
     }
 
@@ -935,6 +1355,1590 @@ namespace RshLib
                     if (kv.Value?.info != null) dict[kv.Key] = kv.Value.info;
             }
             catch { }
+        }
+    }
+
+    /// <summary>
+    /// 自定义物品实例追踪：谁建的、建在哪、之后被谁动了、什么时候销毁。
+    /// 日志带 instanceID，用于排查「教程关地上莫名刷枪」这类只有加载期才出现的问题。
+    /// </summary>
+    internal static class ItemTracker
+    {
+        private sealed class Rec
+        {
+            public Item item;
+            public int id;
+            public Vector3 lastPos;
+            public Transform lastParent;
+            public bool lastActive;
+            public float born;
+        }
+
+        private static readonly List<Rec> _recs = new List<Rec>();
+
+        internal static void OnCreated(GameObject go, string how)
+        {
+            try
+            {
+                if (go == null) return;
+                var it = go.GetComponent<Item>();
+                if (it == null) return;
+
+                // 同一个对象可能被多条路径先后登记，只记第一次
+                int inst = go.GetInstanceID();
+                for (int i = 0; i < _recs.Count; i++)
+                    if (_recs[i].id == inst && _recs[i].item != null) return;
+
+                var t = go.transform;
+                var r = new Rec
+                {
+                    item = it,
+                    id = go.GetInstanceID(),
+                    lastPos = t.position,
+                    lastParent = t.parent,
+                    lastActive = go.activeSelf,
+                    born = Time.realtimeSinceStartup
+                };
+                _recs.Add(r);
+
+                Plugin.Log?.LogInfo("[追踪] 新建 " + it.id + " #" + r.id + " 来源=" + how
+                    + " 位置=" + Fmt(r.lastPos) + " 父=" + (t.parent != null ? t.parent.name : "无")
+                    + " 激活=" + r.lastActive);
+                Plugin.Log?.LogInfo("[追踪] 调用栈: " + Stack());
+            }
+            catch { }
+        }
+
+        internal static void Tick()
+        {
+            try
+            {
+                for (int i = _recs.Count - 1; i >= 0; i--)
+                {
+                    var r = _recs[i];
+                    if (r.item == null)
+                    {
+                        Plugin.Log?.LogInfo("[追踪] 已销毁 #" + r.id
+                            + "（存活 " + (Time.realtimeSinceStartup - r.born).ToString("F1") + " 秒）");
+                        _recs.RemoveAt(i);
+                        continue;
+                    }
+
+                    var t = r.item.transform;
+                    bool active = r.item.gameObject.activeSelf;
+                    if ((t.position - r.lastPos).sqrMagnitude > 1f || t.parent != r.lastParent || active != r.lastActive)
+                    {
+                        Plugin.Log?.LogInfo("[追踪] 变动 " + r.item.id + " #" + r.id
+                            + " " + Fmt(r.lastPos) + " → " + Fmt(t.position)
+                            + " 父=" + (t.parent != null ? t.parent.name : "无")
+                            + " 激活=" + active);
+                        r.lastPos = t.position;
+                        r.lastParent = t.parent;
+                        r.lastActive = active;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static string Fmt(Vector3 v)
+            => "(" + v.x.ToString("F1") + "," + v.y.ToString("F1") + ")";
+
+        /// <summary>截取调用栈，跳过 Harmony 与本层包装，只留真正的发起方</summary>
+        private static string Stack()
+        {
+            try
+            {
+                var st = new System.Diagnostics.StackTrace(2, false);
+                var sb = new System.Text.StringBuilder();
+                int n = 0;
+                for (int i = 0; i < st.FrameCount && n < 8; i++)
+                {
+                    var m = st.GetFrame(i)?.GetMethod();
+                    var t = m?.DeclaringType;
+                    if (t == null) continue;
+                    var tn = t.Name;
+                    if (tn == "ItemTracker" || tn == "Plugin") continue;
+                    if (sb.Length > 0) sb.Append(" < ");
+                    sb.Append(tn).Append('.').Append(m.Name);
+                    n++;
+                }
+                return sb.ToString();
+            }
+            catch { return ""; }
+        }
+    }
+
+    /// <summary>
+    /// 追踪 CUCoreLib 自己那条实例化路径（InstantiateReturn → 克隆模板）。
+    /// 之前那批「每个自定义枪各一把、沿地面排开」的对象就是从这里出来的，
+    /// 但它是 CUCoreLib 内部调用，我们的两个入口都抓不到，只能直接监听它。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class InstantiateReturnTrace
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("CustomInstantiate");
+                if (t == null) return null;
+                foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (m.Name == "InstantiateReturn") return m;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        /// <summary>
+        /// 去重：本帧同 id 已经建过就直接复用，不再让 CUCoreLib 的兜底再建一个。
+        /// （之前试图给 CreateItemFallback 再套补丁，Harmony 生成 IL 失败，只能拦在这里）
+        /// </summary>
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        private static bool Prefix(object[] __args, ref GameObject __result)
+        {
+            try
+            {
+                if (__args == null || __args.Length < 1) return true;
+                var id = __args[0] as string;
+                if (string.IsNullOrEmpty(id)) return true;
+                var key = id.Split('$')[0];
+                if (!Plugin.itemRegistry.ContainsKey(key)) return true;
+
+                if (UtilsCreatePatch.AlreadyMadeThisFrame(key, out var made) && made != null)
+                {
+                    __result = made;
+                    return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(object[] __args, ref GameObject __result)
+        {
+            try
+            {
+                if (__result == null || __args == null || __args.Length < 1) return;
+                var id = __args[0] as string;
+                if (string.IsNullOrEmpty(id)) return;
+                if (!Plugin.itemRegistry.ContainsKey(id)) return;
+
+                ItemTracker.OnCreated(__result, "InstantiateReturn");
+
+                // 位置恰为原点、且是 Utils.Create 兜底出来的实例：
+                // 调用方只是借它读图标/读数值，未必会销毁（教程关的原点正好是训练场中央）。
+                // 直接把它移出视野并关掉，避免以「地上多一把枪」的形式出现。
+                Vector3 pos = Vector3.zero;
+                if (__args.Length > 1)
+                {
+                    if (__args[1] is Vector3 v3) pos = v3;
+                    else if (__args[1] is Vector2 v2) pos = v2;
+                }
+
+                if (pos.sqrMagnitude < 0.01f && StackHas("CreateItemFallback"))
+                {
+                    __result.SetActive(false);
+                    __result.transform.position = new Vector3(0f, -10000f, 0f);
+                    Plugin.Log?.LogInfo("[追踪] 原点临时实例已移出视野: " + id
+                        + " #" + __result.GetInstanceID());
+                }
+            }
+            catch { }
+        }
+
+        private static bool StackHas(string needle)
+        {
+            try
+            {
+                var st = new System.Diagnostics.StackTrace(2, false);
+                for (int i = 0; i < st.FrameCount; i++)
+                {
+                    var m = st.GetFrame(i)?.GetMethod();
+                    if (m == null) continue;
+                    // CreateItemFallback 是方法名，类型名是 UtilsCreatePatches，两个都要看
+                    if (m.Name != null && m.Name.Contains(needle)) return true;
+                    var t = m.DeclaringType;
+                    if (t != null && t.Name != null && t.Name.Contains(needle)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 拦住 RichModifier.Initialize 在「世界方块还没就绪」时的调用。
+    ///
+    /// 读档流程里 WorldGeneration 会把私有字段 worldBlocks 置空，
+    /// 而 Together 的读档 Postfix 会延迟调用富矿层的 Initialize，
+    /// 它在 GenerateOres 里直接访问 worldBlocks[x, y] → NullReferenceException。
+    /// 这个异常会把读档协程中断，结果世界没有从存档恢复，
+    /// 玩家被丢回第一层的初始登录舱。
+    ///
+    /// 这里在方块数组为空时直接跳过：读档本来也不需要重新随机矿脉，
+    /// 矿应该由存档数据恢复。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class RichModifierGuard
+    {
+        private static FieldInfo _blocks;
+
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("RichModifier");
+                return t?.GetMethod("Initialize", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null, new[] { typeof(WorldGeneration) }, null);
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPrefix]
+        private static bool Prefix(WorldGeneration world)
+        {
+            try
+            {
+                if (world == null) return false;
+                if (_blocks == null)
+                    _blocks = AccessTools.Field(typeof(WorldGeneration), "worldBlocks");
+                if (_blocks == null) return true;
+
+                if (_blocks.GetValue(world) == null)
+                {
+                    Plugin.Log?.LogWarning("[修复] worldBlocks 尚未就绪，跳过富矿层重生成（否则会中断读档）");
+                    return false;
+                }
+                return true;
+            }
+            catch { return true; }
+        }
+    }
+
+    /// <summary>
+    /// 新开一局时把种子标记清掉，否则会沿用上一局的快照目录。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class FreshRunSeedResetPatch
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("WorldEngineArbiter");
+                return t?.GetMethod("ApplyForFreshRun", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix()
+        {
+            try
+            {
+                MpRollbackSeedPatch.LastSeed = 0;
+                MpRollbackSeedPatch.PendingTimeMs = 0;
+                Plugin.Log?.LogInfo("[世界快照] 新开一局，快照目录重置");
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 让多人读档按固定种子生成世界，等效于「按主机地图进入」。
+    ///
+    /// 现状：CU SaveManager 判定联机存档要用 krok 引擎，就把世界控制权交给 Together；
+    /// 而 Together 的 mp_save 只有 4KB，仅记录「你在第几层」，不含地形也不含种子。
+    /// 结果每次读档都用随机状态重画地图，玩家改动全丢。
+    ///
+    /// 做法：在 PrepareMpRollback 之后，如果引擎被判成 krok 且种子未激活，
+    /// 就把引擎切成 Self 并 Activate 一个稳定种子。
+    /// 种子优先取 sidecar 里记录的 qolSeed，没有就用 mp_save/save.sv 的 FNV 算一个并回写，
+    /// 这样双端、每次读档拿到的都是同一个种子 → 生成同一张地图。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class MpRollbackSeedPatch
+    {
+        private static Type _arbiter;
+        private static Type _seeded;
+
+        /// <summary>回滚存档里记的玩家位置，世界生成结束后应用</summary>
+        internal static bool HasPendingPos;
+        internal static Vector3 PendingPos;
+
+        /// <summary>当前世界的种子（快照按它分目录，不同存档互不覆盖）</summary>
+        internal static int LastSeed;
+
+        /// <summary>该存档记录的最后游玩时间（毫秒），用于挑对应时间点的快照</summary>
+        internal static long PendingTimeMs;
+
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    Type[] ts;
+                    try { ts = asm.GetTypes(); } catch { continue; }
+                    foreach (var t in ts)
+                    {
+                        if (t == null) continue;
+                        if (t.Name == "WorldEngineArbiter") _arbiter = t;
+                        else if (t.Name == "SeededWorldEngine") _seeded = t;
+                    }
+                }
+                return _arbiter != null ? AccessTools.Method(_arbiter, "PrepareMpRollback") : null;
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(object[] __args)
+        {
+            try
+            {
+                if (_arbiter == null || _seeded == null) return;
+
+                var curPi = _arbiter.GetProperty("Current",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                var cur = curPi?.GetValue(null);
+                if (cur == null || cur.ToString() != "Krok") return;      // 只处理联机回档
+
+                var actPi = _seeded.GetProperty("IsActive",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (actPi != null && (bool)actPi.GetValue(null)) return;
+
+                var sidecar = __args != null && __args.Length > 0 ? __args[0] : null;
+                CapturePos(sidecar);
+                CaptureTime(sidecar);
+                int seed = SeedOf(sidecar);
+                if (seed == 0) return;
+                LastSeed = seed;
+
+                AccessTools.Method(_seeded, "Activate")?.Invoke(null, new object[] { seed, "" });
+
+                var self = Enum.Parse(cur.GetType(), "Self");
+                // private set 必须走 GetSetMethod(true)，PropertyInfo.SetValue 会失败
+                curPi?.GetSetMethod(true)?.Invoke(null, new object[] { self });
+
+                Plugin.Log?.LogWarning("[联机回档] 已切到种子引擎，种子 " + seed
+                    + "（世界将按此种子生成，双端一致）");
+            }
+            catch (Exception e) { Plugin.Log?.LogWarning("[联机回档] 种子接管失败: " + e.Message); }
+        }
+
+        /// <summary>记下存档时间，读地形快照时用来挑最接近的那一份</summary>
+        private static void CaptureTime(object sidecar)
+        {
+            try
+            {
+                if (sidecar == null) return;
+                var pi = sidecar.GetType().GetProperty("LastPlayedAtUnixMs",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (pi == null) return;
+                PendingTimeMs = Convert.ToInt64(pi.GetGetMethod(true).Invoke(sidecar, null));
+            }
+            catch { }
+        }
+
+        /// <summary>把 sidecar 里的玩家坐标记下来，等世界生成完再传送</summary>
+        private static void CapturePos(object sidecar)
+        {
+            try
+            {
+                if (sidecar == null) return;
+                var t = sidecar.GetType();
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+                var hasPi = t.GetProperty("HasPlayerPos", F);
+                if (hasPi == null || !(bool)hasPi.GetGetMethod(true).Invoke(sidecar, null)) return;
+
+                var xPi = t.GetProperty("PlayerX", F);
+                var yPi = t.GetProperty("PlayerY", F);
+                if (xPi == null || yPi == null) return;
+
+                float x = Convert.ToSingle(xPi.GetGetMethod(true).Invoke(sidecar, null));
+                float y = Convert.ToSingle(yPi.GetGetMethod(true).Invoke(sidecar, null));
+                PendingPos = new Vector3(x, y, 0f);
+                HasPendingPos = true;
+
+                Plugin.Log?.LogWarning("[联机回档] 记下存档坐标 " + Fmt(PendingPos) + "，世界生成后应用");
+            }
+            catch { }
+        }
+
+        private static string Fmt(Vector3 v) => "(" + v.x.ToString("F1") + "," + v.y.ToString("F1") + ")";
+
+        /// <summary>
+        /// 读当前世界的种子：联机在 mp_save\STEAM_xxx\save.sv.json，
+        /// 单人在根目录 save.sv.json。两处都要看，否则单人会一直拿 0，
+        /// 快照全塞进 s0 目录，不同单人世界互相覆盖。
+        /// </summary>
+        internal static int AnyQolSeed()
+        {
+            try
+            {
+                var root = Application.persistentDataPath;
+                var list = new List<string>();
+
+                var rootMeta = System.IO.Path.Combine(root, "save.sv.json");
+                if (System.IO.File.Exists(rootMeta)) list.Add(rootMeta);
+
+                var mp = System.IO.Path.Combine(root, "mp_save");
+                if (System.IO.Directory.Exists(mp))
+                    list.AddRange(System.IO.Directory.GetFiles(mp, "save.sv.json", System.IO.SearchOption.AllDirectories));
+
+                // 取修改时间最新的那份
+                string newest = null;
+                long newestT = 0;
+                foreach (var f in list)
+                {
+                    long t = System.IO.File.GetLastWriteTimeUtc(f).Ticks;
+                    if (t > newestT) { newestT = t; newest = f; }
+                }
+                if (newest == null) return 0;
+
+                var txt = System.IO.File.ReadAllText(newest);
+                int i = txt.IndexOf("\"qolSeed\"", StringComparison.Ordinal);
+                if (i < 0) return 0;
+                i = txt.IndexOf(':', i);
+                if (i < 0) return 0;
+
+                int j = i + 1;
+                while (j < txt.Length && (txt[j] == ' ' || txt[j] == '\t')) j++;
+                int start = j;
+                if (j < txt.Length && txt[j] == '-') j++;
+                while (j < txt.Length && char.IsDigit(txt[j])) j++;
+                if (j <= start) return 0;
+
+                return int.TryParse(txt.Substring(start, j - start), out var v) ? v : 0;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>优先取 sidecar 里记的种子；没有就用共享存档文件的 FNV 算一个并回写</summary>
+        private static int SeedOf(object sidecar)
+        {
+            try
+            {
+                if (sidecar != null)
+                {
+                    var t = sidecar.GetType();
+                    var pi = t.GetProperty("QolSeed",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (pi != null)
+                    {
+                        int cur = Convert.ToInt32(pi.GetGetMethod(true).Invoke(sidecar, null));
+                        if (cur != 0) return cur;
+                    }
+                }
+            }
+            catch { }
+
+            int seed = FnvOfSharedSave();
+            if (seed == 0) return 0;
+
+            try
+            {
+                if (sidecar != null)
+                {
+                    var pi = sidecar.GetType().GetProperty("QolSeed",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    pi?.GetSetMethod(true)?.Invoke(sidecar, new object[] { seed });
+                }
+            }
+            catch { }
+
+            return seed;
+        }
+
+        /// <summary>mp_save/save.sv 是双端共享的那个文件，用它算种子两边一致</summary>
+        private static int FnvOfSharedSave()
+        {
+            try
+            {
+                var path = System.IO.Path.Combine(Application.persistentDataPath, "mp_save", "save.sv");
+                if (!System.IO.File.Exists(path)) return 0;
+
+                uint h = 2166136261u;
+                foreach (var b in System.IO.File.ReadAllBytes(path))
+                {
+                    h ^= b;
+                    h *= 16777619u;
+                }
+                int seed = (int)(h & 0x7FFFFFFF);
+                return seed == 0 ? 1 : seed;
+            }
+            catch { return 0; }
+        }
+    }
+
+    /// <summary>
+    /// 世界快照：把整张地图的方块存成文件，读档时灌回去。
+    ///
+    /// 游戏本身只存宽高（WorldSaveData 只有 chunkWidth/chunkHeight），
+    /// 读档永远是按种子重新生成，玩家挖的洞、建的墙全部丢失。
+    /// 这里学泰拉瑞亚的做法——世界文件独立保存：
+    ///   生成结束后 → 把 worldBlocks 整张写成 mp_save/world.&lt;层&gt;.blocks
+    ///   读档生成结束 → 读回来覆盖，只重建有差异的区块
+    /// 1024×1024 的 ushort 是 2MB，泰拉瑞亚的世界文件是 12MB，这个量级完全撑得住。
+    /// </summary>
+    internal class WorldSnapshotTick : MonoBehaviour
+    {
+        private static FieldInfo _blocksField;
+        private bool _sawGenerating;
+        private float _nextSave;
+
+        /// <summary>独立目录，不写 mp_save，避免和存档管理器互相踩</summary>
+        private static string Root
+            => System.IO.Path.Combine(Application.persistentDataPath, "WorldSnapshot");
+
+        /// <summary>按「种子 + 层」分目录：不同存档（不同种子）的世界互不覆盖</summary>
+        private static string DirOf(int layer)
+            => System.IO.Path.Combine(Root, "s" + MpRollbackSeedPatch.LastSeed, "l" + layer);
+
+        private static string CurrentFile(int layer)
+            => System.IO.Path.Combine(DirOf(layer), "current.blocks");
+
+        private void Update()
+        {
+            try
+            {
+                var w = WorldGeneration.world;
+                if (w == null) return;
+
+                // 生成过程结束的那一帧：恢复快照
+                if (w.generatingWorld) { _sawGenerating = true; return; }
+                if (_sawGenerating)
+                {
+                    _sawGenerating = false;
+                    Restore(w);
+                    TeleportOthersToHost();   // 联机：把其他玩家挪到房主身边
+                }
+
+                // 生成结束后玩家对象才存在，所以每帧试着应用一次，成功即清标记
+                if (!w.generatingWorld && MpRollbackSeedPatch.HasPendingPos) ApplyPendingPos();
+
+                // 不再定时保存：快照只在「游戏真正存档」时产生一份，
+                // 没有存档就没有恢复点，这样文件数和存档数一一对应。
+            }
+            catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 异常: " + e.Message); }
+        }
+
+        private void Start()
+        {
+            try
+            {
+                if (!System.IO.Directory.Exists(Root)) { Plugin.Log?.LogInfo("[世界快照] 尚无快照目录"); return; }
+                CleanOrphans();
+                var files = System.IO.Directory.GetFiles(Root, "*.blocks", System.IO.SearchOption.AllDirectories);
+                long totalMb = 0;
+                foreach (var f in files) totalMb += new System.IO.FileInfo(f).Length;
+                Plugin.Log?.LogInfo("[世界快照] 现有快照 " + files.Length + " 份，共 "
+                    + (totalMb / 1024f / 1024f).ToString("F1") + " MB（按种子/层/时间点分开）");
+
+                int shown = 0;
+                foreach (var f in files)
+                {
+                    if (shown++ >= 8) { Plugin.Log?.LogInfo("[世界快照]   …（其余省略）"); break; }
+                    var fi = new System.IO.FileInfo(f);
+                    Plugin.Log?.LogInfo("[世界快照]   " + fi.Name + " "
+                        + (fi.Length / 1024f).ToString("F0") + "KB 修改于 " + fi.LastWriteTime.ToString("MM-dd HH:mm"));
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>整份文件的 FNV-1a，用于比对「存的和读的是不是同一份」</summary>
+        private static uint FnvOfFile(string path)
+        {
+            try
+            {
+                uint h = 2166136261u;
+                using (var fs = System.IO.File.OpenRead(path))
+                {
+                    int n;
+                    var buf = new byte[81920];
+                    while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                        for (int i = 0; i < n; i++) { h ^= buf[i]; h *= 16777619u; }
+                }
+                return h;
+            }
+            catch { return 0; }
+        }
+
+        // 退出不再额外保存：正常退出前游戏会存档（SaveGame 后置已覆盖），
+        // 强退则不产生快照——那本来也不是一个有效的恢复点。
+
+        /// <summary>回滚存档里记的坐标：读档后把角色放回原处（联机下 Together 只会放到出生点）</summary>
+        private static void ApplyPendingPos()
+        {
+            try
+            {
+                if (!MpRollbackSeedPatch.HasPendingPos) return;
+                var body = PlayerCamera.main != null ? PlayerCamera.main.body : null;
+                if (body == null) return;
+
+                var before = body.transform.position;
+                body.transform.position = MpRollbackSeedPatch.PendingPos;
+                MpRollbackSeedPatch.HasPendingPos = false;
+
+                Plugin.Log?.LogWarning("[联机回档] 玩家位置 " + Fmt(before) + " → " + Fmt(MpRollbackSeedPatch.PendingPos)
+                    + "（若明显不对，说明存档坐标与游戏坐标不是同一套）");
+            }
+            catch { }
+        }
+
+        private static string Fmt(Vector3 v) => "(" + v.x.ToString("F1") + "," + v.y.ToString("F1") + ")";
+
+        /// <summary>
+        /// 找到刚写出的游戏存档（单人根目录 / 联机 mp_save 下最新的 save.sv）
+        /// </summary>
+        private static string LatestSaveFile()
+        {
+            try
+            {
+                string best = null;
+                long bestT = 0;
+
+                var root = Application.persistentDataPath;
+                var single = System.IO.Path.Combine(root, "save.sv");
+                if (System.IO.File.Exists(single))
+                {
+                    best = single;
+                    bestT = System.IO.File.GetLastWriteTimeUtc(single).Ticks;
+                }
+
+                var mp = System.IO.Path.Combine(root, "mp_save");
+                if (System.IO.Directory.Exists(mp))
+                {
+                    foreach (var f in System.IO.Directory.GetFiles(mp, "save.sv", System.IO.SearchOption.AllDirectories))
+                    {
+                        long t = System.IO.File.GetLastWriteTimeUtc(f).Ticks;
+                        if (t > bestT) { bestT = t; best = f; }
+                    }
+                }
+                return best;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// 直接从存档文件里取 runTime（gzip 里的 JSON）。
+        /// 比用 savedRunTime + realTimeElapsed 现算更可靠：那是同一份数据的唯一真源。
+        /// </summary>
+        internal static float RunTimeFromSave()
+        {
+            try
+            {
+                var path = LatestSaveFile();
+                if (path == null) return -1f;
+
+                return ParseRunTime(SaveJson(path));
+            }
+            catch { return -1f; }
+        }
+
+        /// <summary>供存档补丁调用：游戏一存档就同步落盘，避免只靠定时和退出</summary>
+        internal static void SaveNow()
+        {
+            try
+            {
+                var w = WorldGeneration.world;
+                if (w != null) Save(w, true);
+            }
+            catch { }
+        }
+
+        private static ushort[,] Blocks(WorldGeneration w)
+        {
+            if (_blocksField == null)
+                _blocksField = AccessTools.Field(typeof(WorldGeneration), "worldBlocks");
+            return _blocksField?.GetValue(w) as ushort[,];
+        }
+
+        private static byte[] Gunzip(byte[] raw)
+        {
+            using (var ms = new System.IO.MemoryStream(raw))
+            using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionMode.Decompress))
+            using (var outMs = new System.IO.MemoryStream())
+            {
+                gz.CopyTo(outMs);
+                return outMs.ToArray();
+            }
+        }
+
+        /// <summary>
+        /// 读取存档内的 JSON 字节流。三种格式都存在，必须都认：
+        ///   PK..    → zip 包，内层通常还是 gzip（新格式，存档管理器打包用）
+        ///   1f 8b   → 纯 gzip（旧格式 / 当前 save.sv）
+        ///   其他    → 明文 JSON
+        /// </summary>
+        internal static byte[] SaveJson(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path)) return null;
+
+                var raw = System.IO.File.ReadAllBytes(path);
+                if (raw.Length < 2) return null;
+
+                if (raw[0] == 0x1f && raw[1] == 0x8b) return Gunzip(raw);
+
+                if (raw[0] == (byte)'P' && raw[1] == (byte)'K')
+                {
+                    using (var ms = new System.IO.MemoryStream(raw))
+                    using (var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read))
+                    {
+                        foreach (var e in zip.Entries)
+                        {
+                            if (!e.Name.EndsWith("save.sv", StringComparison.OrdinalIgnoreCase)) continue;
+
+                            byte[] inner;
+                            using (var st = e.Open())
+                            using (var outMs = new System.IO.MemoryStream())
+                            {
+                                st.CopyTo(outMs);
+                                inner = outMs.ToArray();
+                            }
+                            if (inner.Length > 2 && inner[0] == 0x1f && inner[1] == 0x8b) inner = Gunzip(inner);
+                            return inner;
+                        }
+                    }
+                    return null;
+                }
+
+                return raw;
+            }
+            catch { return null; }
+        }
+
+        private static float ParseRunTime(byte[] json)
+        {
+            try
+            {
+                if (json == null || json.Length == 0) return -1f;
+
+                var text = System.Text.Encoding.UTF8.GetString(json);
+                int i = text.IndexOf("\"runTime\"", StringComparison.Ordinal);
+                if (i < 0) return -1f;
+                i = text.IndexOf(':', i);
+                if (i < 0) return -1f;
+
+                int j = i + 1;
+                while (j < text.Length && (text[j] == ' ' || text[j] == '\t')) j++;
+                int start = j;
+                while (j < text.Length && (char.IsDigit(text[j]) || text[j] == '.' || text[j] == '-'
+                       || text[j] == 'E' || text[j] == 'e' || text[j] == '+')) j++;
+                if (j <= start) return -1f;
+
+                return float.Parse(text.Substring(start, j - start),
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch { return -1f; }
+        }
+
+        /// <summary>从任意格式的存档文件取 runTime（zip / gzip / 明文都支持）</summary>
+        internal static float RunTimeFromSlot(string svPath)
+        {
+            return ParseRunTime(SaveJson(svPath));
+        }
+
+        /// <summary>
+        /// 按 runTime 删掉对应的地形与小地图（存档 = 数据的唯一依据）。
+        /// </summary>
+        internal static void DeleteByRunTime(float runTime, string svPath)
+        {
+            try
+            {
+                if (runTime <= 0f) return;
+                int rt = Mathf.RoundToInt(runTime * 10f);
+
+                // 存档名 42502-3-1796745568.sv 里的中间位是层号：只删这一层的数据，
+                // 其他层同一时刻的存档不受牵连
+                int biome = -1;
+                int sid = -1;
+                try
+                {
+                    var meta = (svPath ?? "") + ".json";
+                    if (System.IO.File.Exists(meta)) sid = QolSeedOf(meta);
+                }
+                catch { }
+
+                var baseName = System.IO.Path.GetFileNameWithoutExtension(svPath ?? "");
+                var parts = baseName.Split('-');
+                if (parts.Length >= 3 && int.TryParse(parts[1], out var b)) biome = b;
+
+                int removed = 0;
+                if (System.IO.Directory.Exists(Root))
+                {
+                    foreach (var seedDir in System.IO.Directory.GetDirectories(Root, "s*"))
+                    {
+                        if (sid > 0)
+                        {
+                            var sd = System.IO.Path.GetFileName(seedDir);
+                            if (sd.Length < 2 || !int.TryParse(sd.Substring(1), out var ds) || ds != sid) continue;
+                        }
+
+                        string layerDir = biome >= 0
+                            ? System.IO.Path.Combine(seedDir, "l" + biome)
+                            : seedDir;      // 解析不出层号时才退回全量
+
+                        if (!System.IO.Directory.Exists(layerDir)) continue;
+
+                        foreach (var f in System.IO.Directory.GetFiles(layerDir, "h*.blocks", System.IO.SearchOption.AllDirectories))
+                        {
+                            var nm = System.IO.Path.GetFileNameWithoutExtension(f);
+                            int dash = nm.IndexOf('-');
+                            if (dash < 0) continue;
+                            if (!int.TryParse(nm.Substring(dash + 1), out var v)) continue;
+                            if (v != rt) continue;
+                            try { System.IO.File.Delete(f); removed++; } catch { }
+                        }
+                    }
+                }
+
+                // 小地图不按层存（一份记录跨层共用），删除存档时不碰它，
+                // 交给启动清理：只有当该时长在所有层都没有存档时才回收
+
+                if (removed > 0)
+                    Plugin.Log?.LogInfo("[世界快照] 随存档按游玩时长删除 " + removed
+                        + " 份数据（时长 " + (rt / 10f).ToString("F1") + " 秒）");
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 存档管理器删掉某个存档时调用：把那个时间点的地形快照一并删掉。
+        /// slotFullPath 形如 CuSaveManager\slots\42502\2026-12-08\42502-0-1796727788.sv，
+        /// 末段就是时间戳。
+        /// </summary>
+        internal static void DeleteSnapshotsFor(string slotFullPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(slotFullPath)) return;
+
+                var name = System.IO.Path.GetFileNameWithoutExtension(slotFullPath);
+                var parts = name.Split('-');
+                if (parts.Length < 3) return;
+                if (!long.TryParse(parts[parts.Length - 1], out var sec) || sec <= 0) return;
+                if (!int.TryParse(parts[1], out var biomeOnly)) biomeOnly = -1;
+
+                if (!System.IO.Directory.Exists(Root)) return;
+
+                // 只删「最接近这一秒」的那一份，避免两个存档相隔很近时误删对方的
+                string best = null;
+                long bestDelta = 61;
+                var searchDirs = new List<string>();
+                foreach (var sd in System.IO.Directory.GetDirectories(Root, "s*"))
+                {
+                    var ld = biomeOnly >= 0 ? System.IO.Path.Combine(sd, "l" + biomeOnly) : sd;
+                    if (System.IO.Directory.Exists(ld)) searchDirs.Add(ld);
+                }
+
+                var allFiles = new List<string>();
+                foreach (var d in searchDirs)
+                {
+                    if (System.IO.Directory.Exists(d))
+                        allFiles.AddRange(System.IO.Directory.GetFiles(d, "h*.blocks"));
+                }
+
+                foreach (var f in allFiles)
+                {
+                    var fn = System.IO.Path.GetFileNameWithoutExtension(f);
+                    int dash3 = fn.IndexOf('-');
+                    var secPart2 = dash3 > 1 ? fn.Substring(1, dash3 - 1) : fn.Substring(1);
+                    if (!long.TryParse(secPart2, out var t)) continue;
+                    long d = Math.Abs(t - sec);
+                    if (d < bestDelta) { bestDelta = d; best = f; }
+                    if (d == 0) { bestDelta = 0; best = f; }     // 秒数精确相等优先
+                }
+
+                if (best != null)
+                {
+                    try { System.IO.File.Delete(best); }
+                    catch { return; }
+                    Plugin.Log?.LogInfo("[世界快照] 随存档删除 " + System.IO.Path.GetFileName(best)
+                        + "（与存档相差 " + bestDelta + " 秒）");
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>一个存档的身份：种子 + 层 + 游玩时长（三段全部相等才算同一份）</summary>
+        internal struct SaveIdentity
+        {
+            public int Seed;
+            public int Layer;
+            public int Rt;
+            public long Mtime;
+            public string Path;
+
+            /// <summary>三段齐全且全部相等才算同一份</summary>
+            public bool SameData(int seed, int layer, int rt)
+                => Seed > 0 && Rt > 0 && Seed == seed && Layer == layer && Rt == rt;
+
+            /// <summary>种子或时长缺失时，只按「层 + 时长」保守匹配，宁可多留不误删</summary>
+            public bool SameLoosely(int layer, int rt)
+                => Rt > 0 && Rt == rt && Layer == layer;
+        }
+
+        /// <summary>
+        /// 读某个存档的身份证。
+        /// 层来自文件名 42502-3-1796745568.sv 的中间位；
+        /// 时长来自 .sv 内 gzip JSON；
+        /// 种子来自同目录同名 .sv.json（没有就退回当前世界的种子）。
+        /// </summary>
+        internal static SaveIdentity IdentityOf(string svPath)
+        {
+            var id = new SaveIdentity { Path = svPath, Seed = -1, Layer = -1, Rt = -1 };
+
+            try
+            {
+                if (string.IsNullOrEmpty(svPath) || !System.IO.File.Exists(svPath)) return id;
+
+                id.Mtime = System.IO.File.GetLastWriteTimeUtc(svPath).Ticks;
+
+                var name = System.IO.Path.GetFileNameWithoutExtension(svPath);
+                var parts = name.Split('-');
+                if (parts.Length >= 3 && int.TryParse(parts[1], out var b) && b >= 0 && b <= 20)
+                    id.Layer = b;
+
+                float rt = RunTimeFromSlot(svPath);
+                if (rt > 0f) id.Rt = Mathf.RoundToInt(rt * 10f);
+
+                var meta = svPath + ".json";
+                if (System.IO.File.Exists(meta)) id.Seed = QolSeedOf(meta);
+            }
+            catch { }
+
+            return id;
+        }
+
+        /// <summary>从 sidecar 文本里取 qolSeed</summary>
+        private static int QolSeedOf(string metaPath)
+        {
+            try
+            {
+                var txt = System.IO.File.ReadAllText(metaPath);
+                int i = txt.IndexOf("\"qolSeed\"", StringComparison.Ordinal);
+                if (i < 0) return 0;
+                i = txt.IndexOf(':', i);
+                if (i < 0) return 0;
+
+                int j = i + 1;
+                while (j < txt.Length && (txt[j] == ' ' || txt[j] == '\t')) j++;
+                int start = j;
+                if (j < txt.Length && txt[j] == '-') j++;
+                while (j < txt.Length && char.IsDigit(txt[j])) j++;
+                if (j <= start) return 0;
+
+                return int.TryParse(txt.Substring(start, j - start), out var v) ? v : 0;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>收集所有存档路径（slots 下 + mp_save + 根目录当前存档）</summary>
+        private static List<string> AllSaveFiles()
+        {
+            var list = new List<string>();
+            try
+            {
+                var root = Application.persistentDataPath;
+
+                var slots = System.IO.Path.Combine(root, "CuSaveManager", "slots");
+                if (System.IO.Directory.Exists(slots))
+                    list.AddRange(System.IO.Directory.GetFiles(slots, "*.sv", System.IO.SearchOption.AllDirectories));
+
+                var mp = System.IO.Path.Combine(root, "mp_save");
+                if (System.IO.Directory.Exists(mp))
+                    list.AddRange(System.IO.Directory.GetFiles(mp, "*.sv", System.IO.SearchOption.AllDirectories));
+
+                var single = System.IO.Path.Combine(root, "save.sv");
+                if (System.IO.File.Exists(single)) list.Add(single);
+            }
+            catch { }
+            return list;
+        }
+
+        /// <summary>
+        /// 清掉没有对应存档的地形快照：存档删了，它的世界数据也没必要留着。
+        /// 判定方式：每个 h&lt;秒&gt;.blocks 去所有 .sv 的时间戳里找 ±60 秒内有没有同伴，
+        /// 没有就删。current.blocks 永远保留（正常读档要用）。
+        /// </summary>
+        private static void CleanOrphans()
+        {
+            try
+            {
+                var saves = AllSaveFiles();
+                if (saves.Count == 0)
+                {
+                    Plugin.Log?.LogInfo("[世界快照] 没找到任何存档文件，跳过清理（避免误删）");
+                    return;
+                }
+
+                // 旧版扁平结构（6.9.3 时期没有种子/层目录），新逻辑已不再读取
+                foreach (var oldF in System.IO.Directory.GetFiles(Root, "world.*.blocks"))
+                {
+                    try { System.IO.File.Delete(oldF); } catch { }
+                }
+
+                // 身份证缓存：只有 mtime 接近的候选才真去解压，避免启动时解 160 多个存档
+                var cache = new Dictionary<string, SaveIdentity>();
+                var saveMtime = new Dictionary<string, long>();
+                foreach (var p in saves)
+                {
+                    try { saveMtime[p] = System.IO.File.GetLastWriteTimeUtc(p).Ticks; } catch { }
+                }
+                const long window = 10L * 60 * 1000 * 10000;   // 10 分钟（Ticks）
+
+                SaveIdentity GetId(string p)
+                {
+                    if (cache.TryGetValue(p, out var c)) return c;
+                    c = IdentityOf(p);
+                    cache[p] = c;
+                    return c;
+                }
+
+                int removed = 0;
+                foreach (var seedDir in System.IO.Directory.GetDirectories(Root, "s*"))
+                {
+                    int seed = 0;
+                    var sdName = System.IO.Path.GetFileName(seedDir);
+                    if (sdName.Length < 2 || !int.TryParse(sdName.Substring(1), out seed)) continue;
+
+                    foreach (var layerDir in System.IO.Directory.GetDirectories(seedDir, "l*"))
+                    {
+                        int layer = 0;
+                        var ldName = System.IO.Path.GetFileName(layerDir);
+                        if (ldName.Length < 2 || !int.TryParse(ldName.Substring(1), out layer)) continue;
+
+                        foreach (var f in System.IO.Directory.GetFiles(layerDir, "h*.blocks"))
+                        {
+                            var fn = System.IO.Path.GetFileNameWithoutExtension(f);
+                            int dash = fn.IndexOf('-');
+                            if (dash < 0) continue;
+                            if (!int.TryParse(fn.Substring(dash + 1), out var rt)) continue;
+
+                            long mt = 0;
+                            try { mt = System.IO.File.GetLastWriteTimeUtc(f).Ticks; } catch { }
+
+                            bool kept = false;
+
+                            // 先按完整身份证（种子+层+时长）
+                            foreach (var p in saves)
+                            {
+                                var id = GetId(p);
+                                if (id.SameData(seed, layer, rt)) { kept = true; break; }
+                            }
+
+                            // 身份证不全的存档（比如没有 .sv.json）只按层+时长保守匹配，宁可多留
+                            if (!kept)
+                            {
+                                foreach (var p in saves)
+                                {
+                                    var id = GetId(p);
+                                    if (id.Seed > 0) continue;
+                                    if (id.SameLoosely(layer, rt)) { kept = true; break; }
+                                }
+                            }
+
+                            if (!kept)
+                            {
+                                try { System.IO.File.Delete(f); removed++; } catch { }
+                            }
+                        }
+                    }
+                }
+
+                // 小地图：minimap.<种子>.<时长>.bin，只要还有任一层存在该 (种子, 时长) 的存档就保留
+                try
+                {
+                    foreach (var f in System.IO.Directory.GetFiles(Application.persistentDataPath, "minimap.*.*.bin"))
+                    {
+                        var fn = System.IO.Path.GetFileNameWithoutExtension(f);
+                        var seg = fn.Split('.');
+                        if (seg.Length < 4) continue;
+                        if (!int.TryParse(seg[1], out var mseed)) continue;
+                        if (!int.TryParse(seg[2], out var mrt)) continue;
+
+                        bool kept = false;
+                        foreach (var p in saves)
+                        {
+                            var id = GetId(p);
+                            if (id.Seed == mseed && id.Rt == mrt) { kept = true; break; }
+                        }
+                        if (!kept)
+                        {
+                            try { System.IO.File.Delete(f); removed++; } catch { }
+                        }
+                    }
+                }
+                catch { }
+
+                if (removed > 0)
+                    Plugin.Log?.LogInfo("[世界快照] 已按身份证清理 " + removed + " 份无主数据（地形/小地图）");
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 挑一份快照：优先与这次读的存档时间点对应的历史副本，
+        /// 没有就用最近一次保存的 current。
+        /// </summary>
+        private static string PickSnapshot(int layer)
+        {
+            try
+            {
+                var dir = DirOf(layer);
+                if (!System.IO.Directory.Exists(dir)) return null;
+
+                // 游玩时长最可靠，但要用「存档文件里的值」：
+                // 读档那一刻内存中的 savedRunTime 可能还没赋值，会退化成 0。
+                int wantRt;
+                float srcRt = RunTimeFromSave();
+                if (srcRt > 0f) wantRt = Mathf.RoundToInt(srcRt * 10f);
+                else wantRt = Mathf.RoundToInt(SaveSystem.savedRunTime * 10f);
+                if (wantRt > 0)
+                {
+                    string byRt = null;
+                    int bestRt = int.MaxValue;
+                    foreach (var f in System.IO.Directory.GetFiles(dir, "h*.blocks"))
+                    {
+                        var nm = System.IO.Path.GetFileNameWithoutExtension(f);
+                        int dash = nm.IndexOf('-');
+                        if (dash < 0) continue;
+                        if (!int.TryParse(nm.Substring(dash + 1), out var rt)) continue;
+                        int d = Math.Abs(rt - wantRt);
+                        if (d < bestRt) { bestRt = d; byRt = f; }
+                    }
+                    // 0.5 秒以内算同一时刻
+                    if (byRt != null && bestRt <= 5)
+                    {
+                        Plugin.Log?.LogInfo("[世界快照] 按游玩时长匹配到 " + System.IO.Path.GetFileName(byRt)
+                            + "（时长 " + (wantRt / 10f).ToString("F1") + " 秒，相差 " + (bestRt / 10f).ToString("F1") + " 秒）");
+                        return byRt;
+                    }
+                }
+
+                long wantSec = MpRollbackSeedPatch.PendingTimeMs / 1000;
+                if (wantSec > 0)
+                {
+                    string best = null;
+                    long bestDelta = long.MaxValue;
+                    foreach (var f in System.IO.Directory.GetFiles(dir, "h*.blocks"))
+                    {
+                        var name = System.IO.Path.GetFileNameWithoutExtension(f);
+                        if (name.Length < 2 || !long.TryParse(name.Substring(1), out var sec)) continue;
+                        long delta = Math.Abs(wantSec - sec);
+                        if (delta < bestDelta) { bestDelta = delta; best = f; }
+                    }
+                    // 「保存并退出」时两份数据是同一刻写的，误差应在 1 分钟内
+                    if (best != null && bestDelta <= 60)
+                    {
+                        Plugin.Log?.LogInfo("[世界快照] 匹配到 " + System.IO.Path.GetFileName(best)
+                            + "（与存档相差 " + bestDelta + " 秒）");
+                        return best;
+                    }
+                    if (best != null)
+                        Plugin.Log?.LogInfo("[世界快照] 最近一份相差 " + bestDelta + " 秒，超过 1 分钟，改用最新");
+                }
+
+                var cur = CurrentFile(layer);
+                return System.IO.File.Exists(cur) ? cur : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>每个种子/层只留最近 10 个时间点</summary>
+        private static void TrimHistory(int layer)
+        {
+            try
+            {
+                var dir = DirOf(layer);
+                var files = System.IO.Directory.GetFiles(dir, "h*.blocks");
+                if (files.Length <= 10) return;
+
+                Array.Sort(files, StringComparer.Ordinal);          // h<毫秒> 文件名按时间递增
+                for (int i = 0; i < files.Length - 10; i++)
+                {
+                    try { System.IO.File.Delete(files[i]); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void Save(WorldGeneration w, bool history = false)
+        {
+            try
+            {
+                // 单人不走 PrepareMpRollback，LastSeed 会是 0，快照会全塞进 s0。
+                // 这里补一次：从 sidecar（单人根目录 / 联机 mp_save）取种子。
+                if (MpRollbackSeedPatch.LastSeed == 0)
+                {
+                    int seed = MpRollbackSeedPatch.AnyQolSeed();
+                    if (seed != 0) MpRollbackSeedPatch.LastSeed = seed;
+                }
+
+                var b = Blocks(w);
+                if (b == null) return;
+
+                int wd = b.GetLength(0), ht = b.GetLength(1);
+                if (wd <= 0 || ht <= 0) return;
+
+                var path = CurrentFile(w.biomeDepth);
+                var tmp = path + ".tmp";
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+
+                using (var fs = System.IO.File.Create(tmp))
+                using (var bw = new System.IO.BinaryWriter(fs))
+                {
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("CUB1"));
+                    bw.Write(wd);
+                    bw.Write(ht);
+                    for (int y = 0; y < ht; y++)
+                        for (int x = 0; x < wd; x++)
+                            bw.Write(b[x, y]);
+                }
+
+                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                System.IO.File.Move(tmp, path);
+
+                // 历史副本：只在「游戏真正存档」时留一份。
+                // 15 秒的定时保存只更新 current，否则每小时会堆出两百多个 2MB 文件。
+                if (history) try
+                {
+                    // 用秒级时间戳，和存档管理器的 42502-0-<秒>.sv 对齐；
+                    // 不清理旧份数——每个存档时间点保留自己的地形
+                    long sec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    // 以存档文件里的 runTime 为准，取不到才退回现算
+                    float srcRt = RunTimeFromSave();
+                    if (srcRt < 0f) srcRt = SaveSystem.savedRunTime + w.realTimeElapsed;
+                    int rt10 = Mathf.RoundToInt(srcRt * 10f);
+                    var hist = System.IO.Path.Combine(DirOf(w.biomeDepth), "h" + sec + "-" + rt10 + ".blocks");
+                    if (!System.IO.File.Exists(hist))
+                    {
+                        // 历史留档压一遍：地形数据 2MB 压完通常只剩几百 KB，
+                        // 这样「按存档保留历史」才不至于把盘吃满；解压只要几毫秒。
+                        using (var srcFs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read))
+                        using (var dstFs = new System.IO.FileStream(hist, System.IO.FileMode.Create, System.IO.FileAccess.Write))
+                        using (var gz = new System.IO.Compression.GZipStream(dstFs,
+                                   System.IO.Compression.CompressionLevel.Fastest))
+                        {
+                            srcFs.CopyTo(gz);
+                        }
+                    }
+                    Plugin.Log?.LogInfo("[世界快照] 留档 h" + sec + "-" + rt10 + ".blocks（第 "
+                        + w.biomeDepth + " 层，游玩时长 " + (rt10 / 10f).ToString("F1") + " 秒）");
+                }
+                catch { }
+
+                uint sum = FnvOfFile(path);
+                var fi = new System.IO.FileInfo(path);
+                Plugin.Log?.LogWarning("[世界快照] 已保存 第 " + w.biomeDepth + " 层 种子 "
+                    + MpRollbackSeedPatch.LastSeed + " " + (fi.Length / 1024f).ToString("F0") + "KB 校验=" + sum.ToString("X8"));
+            }
+            catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 保存失败: " + e.Message); }
+        }
+
+        /// <summary>
+        /// 联机回档时只有房主的位置随存档恢复，其他玩家还停在原处。
+        /// 把他们一并挪到房主身边，避免有人卡在地形里或者掉进改了位置的坑。
+        /// 只处理带 Player / PlayerCamera 组件的 Body，不碰动物与尸体。
+        /// </summary>
+        internal static void TeleportOthersToHost()
+        {
+            try
+            {
+                var cam = PlayerCamera.main;
+                if (cam == null || cam.body == null) return;
+
+                var hostBody = cam.body;
+                var pos = hostBody.transform.position;
+                int moved = 0;
+
+                foreach (var b in UnityEngine.Object.FindObjectsOfType<Body>())
+                {
+                    if (b == null || b == hostBody) continue;
+                    if (b.GetComponent("Player") == null && b.GetComponent("PlayerCamera") == null) continue;
+
+                    b.transform.position = pos;
+                    moved++;
+                }
+
+                if (moved > 0)
+                    Plugin.Log?.LogInfo("[世界快照] 已把 " + moved + " 名其他玩家移到房主位置");
+            }
+            catch { }
+        }
+
+        private static void Restore(WorldGeneration w)
+        {
+            try
+            {
+                var path = PickSnapshot(w.biomeDepth);
+                if (path == null) return;
+
+                var b = Blocks(w);
+                if (b == null) return;
+
+                int wd = b.GetLength(0), ht = b.GetLength(1);
+                int cs = WorldGeneration.CHUNKSIZE;
+
+                var changed = new HashSet<Vector2Int>();
+
+                var raw = System.IO.File.ReadAllBytes(path);
+                if (raw.Length > 2 && raw[0] == 0x1f && raw[1] == 0x8b) raw = Gunzip(raw);
+
+                using (var fs = new System.IO.MemoryStream(raw))
+                using (var br = new System.IO.BinaryReader(fs))
+                {
+                    if (System.Text.Encoding.ASCII.GetString(br.ReadBytes(4)) != "CUB1") return;
+                    int fw = br.ReadInt32(), fh = br.ReadInt32();
+                    if (fw != wd || fh != ht)
+                    {
+                        Plugin.Log?.LogWarning("[世界快照] 尺寸不符（存档 " + fw + "x" + fh
+                            + "，当前 " + wd + "x" + ht + "），跳过恢复");
+                        return;
+                    }
+
+                    for (int y = 0; y < ht; y++)
+                    {
+                        for (int x = 0; x < wd; x++)
+                        {
+                            ushort v = br.ReadUInt16();
+                            if (b[x, y] == v) continue;
+                            b[x, y] = v;
+                            changed.Add(new Vector2Int(x / cs, y / cs));
+                        }
+                    }
+                }
+
+                foreach (var c in changed) w.UpdateChunk(c);
+
+                Plugin.Log?.LogWarning("[世界快照] 已恢复 第 " + w.biomeDepth + " 层 种子 "
+                    + MpRollbackSeedPatch.LastSeed + " " + System.IO.Path.GetFileName(path)
+                    + " 差异 " + changed.Count + " 区块 校验=" + FnvOfFile(path).ToString("X8"));
+            }
+            catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 恢复失败: " + e.Message); }
+        }
+    }
+
+    /// <summary>
+    /// 游戏每次存档（含存档管理器的「存档并退出」）都顺手落一次世界快照。
+    /// 只靠 60 秒定时会漏掉「砸完东西立刻退出」这种操作。
+    /// </summary>
+    [HarmonyPatch(typeof(SaveSystem), "SaveGame")]
+    internal static class SaveSnapshotOnSavePatch
+    {
+        [HarmonyPostfix]
+        private static void Postfix()
+        {
+            try { WorldSnapshotTick.SaveNow(); }
+            catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 存档时保存失败: " + e.Message); }
+        }
+    }
+
+    /// <summary>
+    /// 修 EnhancedTools.AutoChargerStatus 的 bug：
+    /// 它在 Awake 里给物品挂了一个 Talker，只复制了 textPrefab / talkSoundCustom / talkTimeMult，
+    /// 唯独没设 body。之后 TalkElectronic(text, item) 看到物品自带 Talker 就直接用，
+    /// Talk 里访问 body 就是空引用（新版 CUCoreLib 不再兜底）。
+    ///
+    /// 这里在 Awake 之后补上 body（用玩家自己的），提示就能正常显示，不需要改它的 dll。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class AutoChargerTalkerBodyFix
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("EnhancedTools.AutoChargerStatus");
+                return t?.GetMethod("Awake", BindingFlags.NonPublic | BindingFlags.Instance);
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(MonoBehaviour __instance)
+        {
+            try
+            {
+                if (__instance == null) return;
+
+                var talker = __instance.GetComponent("Talker");
+                if (talker == null) return;
+
+                var bodyF = talker.GetType().GetField("body",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (bodyF == null) return;
+                if (bodyF.GetValue(talker) != null) return;      // 已有就不动
+
+                var cam = PlayerCamera.main;
+                var body = cam != null ? cam.body : null;
+                if (body == null) return;
+
+                bodyF.SetValue(talker, body);
+                Plugin.Log?.LogInfo("[RshLib] 已为自动充电器提示补上 body");
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// EnhancedTools 的自动充电器提示会经 CUCoreUtils.TalkElectronic 走代理 Talker，
+    /// 那个代理没有 Body，新版 CUCoreLib 的 Talker.Talk 里直接抛 NullReferenceException，
+    /// 每帧刷一次控制台。
+    ///
+    /// 这里在 Talker.Talk(List&lt;string&gt;, Limb, bool, bool) 上挂 Finalizer：
+    /// 只吞掉 NullReferenceException，其它异常照常抛出，不影响真正的问题排查。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class TalkerNreGuard
+    {
+        private static float _lastLog;
+
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("Talker");
+                if (t == null) return null;
+
+                foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.Name != "Talk") continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length == 4
+                        && ps[0].ParameterType == typeof(List<string>)
+                        && ps[1].ParameterType.Name == "Limb")
+                        return m;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        [HarmonyFinalizer]
+        private static Exception Finalizer(Exception __exception)
+        {
+            if (__exception is NullReferenceException)
+            {
+                if (Time.unscaledTime - _lastLog > 30f)
+                {
+                    _lastLog = Time.unscaledTime;
+                    Plugin.Log?.LogWarning("[RshLib] 已拦截一次 Talker 空引用（第三方提示，30 秒内只记一次）");
+                }
+                return null;      // 吞掉，不让它刷控制台
+            }
+            return __exception;
+        }
+    }
+
+    /// <summary>
+    /// 存档管理器删存档时（SaveStore.DeleteSlot），顺手把它那个时间点的地形快照也删掉。
+    /// 用户的存档列表就是世界数据的存在依据：存档没了，地形也不必留。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class SlotDeleteCleanupPatch
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("SaveStore");
+                return t?.GetMethod("DeleteSlot", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPrefix]
+        private static void Prefix(string slotFullPath)
+        {
+            try
+            {
+                // 文件还在时读 runTime，按「时长」精确删除（存档与数据一一对应）
+                float rt = WorldSnapshotTick.RunTimeFromSlot(slotFullPath);
+                if (rt > 0f) WorldSnapshotTick.DeleteByRunTime(rt, slotFullPath);
+            }
+            catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 联动删除失败: " + e.Message); }
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(string slotFullPath)
+        {
+            try { WorldSnapshotTick.DeleteSnapshotsFor(slotFullPath); }   // 时间戳兜底
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 帧时间探针：每 5 秒输出平均/最差帧时间与内存变化，
+    /// 用来定位卡顿是持续的（渲染/每帧逻辑）还是间歇的（某次重建/GC）。
+    /// </summary>
+    internal class FrameTimeProbe : MonoBehaviour
+    {
+        private float _acc;
+        private int _n;
+        private float _max;
+        private float _next;
+        private long _lastMem;
+        private int _worstAt;
+
+        private void Start() { _next = Time.unscaledTime + 5f; }
+
+        private void Update()
+        {
+            try
+            {
+                float dt = Time.unscaledDeltaTime;
+                _acc += dt; _n++;
+                if (dt > _max) { _max = dt; _worstAt = Time.frameCount; }
+
+                if (Time.unscaledTime < _next) return;
+                _next = Time.unscaledTime + 5f;
+
+                float avg = _acc / Mathf.Max(1, _n);
+                long mem = GC.GetTotalMemory(false);
+                long dm = _lastMem == 0 ? 0 : (mem - _lastMem) / 1024;
+                _lastMem = mem;
+
+                Plugin.Log?.LogWarning("[性能] FPS " + Mathf.RoundToInt(1f / Mathf.Max(0.0001f, avg))
+                    + " | 平均帧 " + (avg * 1000f).ToString("F1") + "ms"
+                    + " | 最差 " + (_max * 1000f).ToString("F0") + "ms(帧" + _worstAt + ")"
+                    + " | " + _n + " 帧/5s"
+                    + " | 内存 " + (mem / 1048576) + "MB (" + dm + "KB/5s)");
+
+                _acc = 0f; _n = 0; _max = 0f;
+            }
+            catch { }
+        }
+    }
+
+    internal class ItemTrackerTick : MonoBehaviour
+    {
+        private float _next;
+
+        private void Update()
+        {
+            if (Time.unscaledTime < _next) return;
+            _next = Time.unscaledTime + 0.25f;
+            ItemTracker.Tick();
         }
     }
 }

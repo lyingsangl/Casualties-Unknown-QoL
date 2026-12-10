@@ -1,3 +1,10 @@
+## 2026-12-10 — Save identity, world map rework, multiplayer fixes
+
+- **RshLib 6.9.25** — world snapshot identity is now the save itself: three fields (qolSeed + layer + runTime), read straight out of `save.sv`; supports both gzip-only and zip-wrapped saves. Orphan cleanup and slot deletion both compare that identity, so deleting one save never touches another layer or world. History snapshots are gzip-compressed (2048 KB → ~310 KB). Multiplayer rollback now moves non-host players to the host position. Also patches `EnhancedTools.AutoChargerStatus` to supply the missing `Talker.body` (root cause of the per-frame NullReferenceException), plus a Finalizer guard for `Talker.Talk`.
+- **MiniMapLite 1.12.29** — rendering rewritten around a **world-anchored static texture** (Terraria/TerraMap approach): exploration writes pixels once, display crops via texture coordinates, so moving and zooming cost zero traversal. Fog has three distinct tones (unexplored pure black / explored air / terrain) so the border is readable. 1px black border around the texture fixes the stretched-edge artifact at world boundaries. Big map has 6 discrete zoom steps and the same hover block-name lookup as the minimap.
+- **AmmoPress 2.10.7** — shell collector no longer yields geofruit in multiplayer. Root cause: vanilla `AmmoTypeToItem` falls back to `"geofruit"` for unknown ammo types (ours is 99), and the id-based interception silently fails online because Together replaces `Item.id` with a numeric network id. Fixed by postfixing `AmmoTypeToItem` so 99 maps to `"casing"`.
+- **GunHolstersCN 1.0.3** — new plugin: Chinese localisation for Gun Holsters 1.2.3. `CustomItemInfo.fullName` lives on the base class, so field lookup walks the inheritance chain.
+
 ## 2026-11-25 — Gun pack split, ammo loading, recipe ban
 
 - **DietDrug 21.6.0** — concentrated drug variants (100 mL + heat source → 10 mL bottle, 10× potency with a 100 mL cap), per-drug bottle tints with a white plastic cap, empty bottles self-destruct, test drugs disabled by default with an in-game settings toggle, concentrated liquids excluded from mini-barrel loot.
