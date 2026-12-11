@@ -15,7 +15,7 @@ using UnityEngine;
 
 namespace MiniMapLite
 {
-    [BepInPlugin("com.local.minimaplite", "MiniMap Lite", "1.12.29")]
+    [BepInPlugin("com.local.minimaplite", "MiniMap Lite", "1.14.0")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ConfigEntry<bool> Enabled;
@@ -61,6 +61,7 @@ namespace MiniMapLite
         private void Awake()
         {
             Log = Logger;
+
 
             // 存档时留档探索记录的补丁（挂在 SaveSystem.SaveGame 后置）。
             // 只定义 [HarmonyPatch] 不调用 PatchAll 是不会生效的，之前就漏了这一步。
@@ -156,7 +157,39 @@ namespace MiniMapLite
                     }
                     catch { }
 
-                    Log.LogInfo("小地图设置已注册到「游戏」页（minimap_scale）");
+                    // 「重置小地图数据」按钮（用开关模拟，勾一次执行一次）
+                    try
+                    {
+                        var sb = new SettingBool
+                        {
+                            name = "minimap_reset",
+                            category = Setting.SettingCategory.Game,
+                            value = false
+                        };
+                        sb.apply = () =>
+                        {
+                            if (sb.value)
+                            {
+                                MapRenderer.ResetAllMapData();
+                                sb.value = false;      // 执行后自动弹回
+                            }
+                        };
+                        list.Add(sb);
+
+                        try
+                        {
+                            var d = Locale.currentLang?.other;
+                            if (d != null)
+                            {
+                                bool en = (Locale.currentLang.name ?? "").IndexOf("english", StringComparison.OrdinalIgnoreCase) >= 0;
+                                d["gamesetminimap_reset"] = en ? "Reset minimap data" : "重置小地图数据";
+                            }
+                        }
+                        catch { }
+                    }
+                    catch (Exception e) { Log.LogWarning("注册重置开关失败: " + e.Message); }
+
+                    Log.LogInfo("小地图设置已注册到「游戏」页（minimap_scale / minimap_reset）");
                     yield break;
                 }
                 catch { }
@@ -198,6 +231,8 @@ namespace MiniMapLite
     internal class MapRenderer : MonoBehaviour
     {
         internal static MapRenderer Instance;
+
+        private void Awake() { Instance = this; }
         private Type _wgType;
         private FieldInfo _fWorld, _fWidth, _fHeight;
         private MethodInfo _mToBlock, _mGetBlock;
@@ -220,6 +255,11 @@ namespace MiniMapLite
 
         private readonly Dictionary<ushort, Color32> _colorCache = new Dictionary<ushort, Color32>();
         private readonly HashSet<long> _explored = new HashSet<long>();
+
+        // 探索记录必须按层分开：从 1 层走到 6 层时，之前所有层的坐标会堆在同一个集合里，
+        // 地图就会把旧层的探索范围画到当前层的方块上（看起来像"上一层的接过来了"）。
+        private int _curLayer = int.MinValue;
+
         private string _mapFile;
         private bool _mapLoaded;
 
@@ -548,9 +588,23 @@ namespace MiniMapLite
                     if (_blocksArray == null) return;
 
                     _mapLoaded = true;
+                    _curLayer = CurrentLayer();
                     CleanOrphanMaps();
                     LoadMap();
                 }
+
+                // 换层：探索记录按层隔离，否则旧层坐标会画到当前层上
+                int layerNow = CurrentLayer();
+                if (layerNow != _curLayer)
+                {
+                    _curLayer = layerNow;
+                    _explored.Clear();
+                    _paintQueue.Clear();
+                    _painted = 0;
+                    if (_worldTex != null) { Destroy(_worldTex); _worldTex = null; _worldNative = default; _worldPix = null; }
+                    LoadMap();
+                }
+
                 if (_paintQueue.Count > 0) PaintQueued();
 
                 if (_mapDirty && Time.unscaledTime >= _nextFlush) SaveMap();
@@ -668,19 +722,40 @@ namespace MiniMapLite
                 string latest = null;
                 long latestMt = 0;
 
-                foreach (var f in System.IO.Directory.GetFiles(dir, "minimap.*.*.bin"))
+                int wantLayer = _curLayer == int.MinValue ? CurrentLayer() : _curLayer;
+
+                foreach (var f in System.IO.Directory.GetFiles(dir, "minimap.*.bin"))
                 {
-                    var name = System.IO.Path.GetFileNameWithoutExtension(f);   // minimap.<seed>.<rt>
+                    var name = System.IO.Path.GetFileNameWithoutExtension(f);
+                    // 新格式 minimap.<种子>.<层>.<时长>；旧格式 minimap.<种子>.<时长>
                     var seg = name.Split('.');
                     if (seg.Length < 3) continue;
-                    if (!int.TryParse(seg[1], out var seed)) continue;
-                    if (!int.TryParse(seg[2], out var rt)) continue;
+
+                    bool hasLayer = seg.Length >= 4 && int.TryParse(seg[2], out _);
+                    int layer = 0;
+                    int rt = 0;
+                    int seed = 0;
+
+                    if (hasLayer)
+                    {
+                        if (!int.TryParse(seg[1], out seed)) continue;
+                        int.TryParse(seg[2], out layer);
+                        if (!int.TryParse(seg[3], out rt)) continue;
+                    }
+                    else
+                    {
+                        if (!int.TryParse(seg[1], out seed)) continue;
+                        if (!int.TryParse(seg[2], out rt)) continue;
+                        layer = -1;      // 旧格式没有层信息
+                    }
 
                     long mt = System.IO.File.GetLastWriteTimeUtc(f).Ticks;
                     if (mt > latestMt) { latestMt = mt; latest = f; }
 
                     if (want <= 0 || wantSeed <= 0) continue;
                     if (seed != wantSeed) continue;              // 种子不同 = 另一个世界，绝不使用
+                    if (layer < 0) continue;                     // 旧格式不含层信息，用它必然串层，直接跳过
+                    if (layer != wantLayer) continue;            // 层不同 = 本地图用不上
 
                     int d = Math.Abs(rt - want);
                     if (d < bestDelta) { bestDelta = d; best = f; }
@@ -814,7 +889,8 @@ namespace MiniMapLite
             // 这样回滚到哪个存档，读到就是那个时刻的探索范围。
             var dir = MapDir();
             if (string.IsNullOrEmpty(dir)) return;
-            _mapFile = System.IO.Path.Combine(dir, "minimap.current.bin");
+            if (_curLayer == int.MinValue) _curLayer = CurrentLayer();
+            _mapFile = System.IO.Path.Combine(dir, "minimap.current." + _curLayer + ".bin");
             try
             {
                 var fileDir = System.IO.Path.GetDirectoryName(_mapFile);
@@ -937,19 +1013,22 @@ namespace MiniMapLite
 
                 SaveMap();     // 先保证 current 是最新的
 
-                var cur = System.IO.Path.Combine(dir, "minimap.current.bin");
+                if (_curLayer == int.MinValue) _curLayer = CurrentLayer();
+                var cur = System.IO.Path.Combine(dir, "minimap.current." + _curLayer + ".bin");
                 if (!System.IO.File.Exists(cur)) return;
 
                 int seed = WorldSeed();
-                var snap = System.IO.Path.Combine(dir, "minimap." + seed + "." + rt + ".bin");
+                var snap = System.IO.Path.Combine(dir,
+                    "minimap." + seed + "." + _curLayer + "." + rt + ".bin");
                 if (System.IO.File.Exists(snap))
                 {
                     // 同一时刻可能被 SaveGame / Pause / Focus 连续触发，已存在就不再重复写
                     return;
                 }
                 System.IO.File.Copy(cur, snap, true);
-                Plugin.Log.LogInfo("[小地图] 留档 minimap." + seed + "." + rt + ".bin（种子 "
-                    + seed + "，游玩时长 " + (rt / 10f).ToString("F1") + " 秒）");
+                Plugin.Log.LogInfo("[小地图] 留档 minimap." + seed + "." + _curLayer + "." + rt
+                    + ".bin（种子 " + seed + "，第 " + _curLayer + " 层，游玩时长 "
+                    + (rt / 10f).ToString("F1") + " 秒）");
             }
             catch (Exception e) { Plugin.Log.LogWarning("[小地图] 留档失败: " + e.Message); }
         }
@@ -1068,12 +1147,12 @@ namespace MiniMapLite
                 int w = arr.GetLength(0), h = arr.GetLength(1);
                 if (w <= 0 || h <= 0 || _worldTex == null) return;
 
-                if (!_worldNative.IsCreated) _worldNative = _worldTex.GetRawTextureData<Color32>();
-                bool ok = _worldNative.IsCreated && _worldNative.Length == (w + 2) * (h + 2);
-                if (!ok) return;
-
                 int budget = Mathf.Min(4000, _paintQueue.Count);
                 _painted += budget;
+                int stride = w + 2;
+
+                // 只写托管数组。之前每帧写原生视图再 Apply，Apply 会让视图失效，
+                // 反复"取视图-写-Apply"最后一批像素没真正进贴图，表现就是只有视野内那一块有颜色。
                 for (int i = 0; i < budget; i++)
                 {
                     long k = _paintQueue.Dequeue();
@@ -1081,16 +1160,16 @@ namespace MiniMapLite
                     int y = (int)(k & 0xFFFFFFFF);
                     if (x < 0 || y < 0 || x >= w || y >= h) continue;
 
-                    var c = ColorOf(GetBlockFast(x, y));
-                    _worldNative[(y + 1) * (w + 2) + (x + 1)] = c;
+                    _worldPix[(y + 1) * stride + (x + 1)] = ColorOf(GetBlockFast(x, y));
                 }
-
-                _worldTex.Apply(false, false);
-                _worldNative = default;      // Apply 后视图失效
-                _worldDirty = false;
 
                 if (_paintQueue.Count == 0)
                 {
+                    // 全部画完后一次性上传，只分配一次，显示上就是"一秒内地图整体亮起"
+                    _worldTex.SetPixels32(_worldPix);
+                    _worldTex.Apply(false, false);
+                    _worldNative = default;
+                    _worldDirty = false;
                     Plugin.Log.LogInfo("[小地图] 探索区域补画完成，共 " + _painted + " 格");
                     _painted = 0;
                 }
@@ -1103,6 +1182,52 @@ namespace MiniMapLite
                     Plugin.Log?.LogWarning("[小地图] 补画失败: " + e.Message);
                 }
             }
+        }
+
+        /// <summary>
+        /// 清空全部小地图数据：只删 persistentDataPath 下的 minimap*.bin，
+        /// 不动存档、不动地形快照。清完把内存状态一起复位，下次进图从零记录。
+        /// </summary>
+        internal static void ResetAllMapData()
+        {
+            try
+            {
+                int removed = 0;
+                var root = Application.persistentDataPath;
+                foreach (var f in System.IO.Directory.GetFiles(root, "minimap*.bin"))
+                {
+                    try { System.IO.File.Delete(f); removed++; } catch { }
+                }
+
+                // 内存态复位（下次 Update 会重新建贴图与集合）
+                if (Instance != null)
+                {
+                    Instance._explored.Clear();
+                    Instance._paintQueue.Clear();
+                    Instance._painted = 0;
+                    if (Instance._worldTex != null) { Destroy(Instance._worldTex); Instance._worldTex = null; }
+                    Instance._worldNative = default;
+                    Instance._worldPix = null;
+                    Instance._curLayer = int.MinValue;
+                    Instance._mapLoaded = false;
+                }
+                Plugin.Log?.LogWarning("[小地图] 已清空 " + removed + " 份小地图数据，重新开始记录");
+            }
+            catch (Exception e) { Plugin.Log?.LogWarning("[小地图] 清空失败: " + e.Message); }
+        }
+
+        /// <summary>当前世界层级（biomeDepth）。取不到时返回 0。</summary>
+        private int CurrentLayer()
+        {
+            try
+            {
+                var w = _fWorld?.GetValue(null);
+                if (w == null) return 0;
+                var f = _wgType.GetField("biomeDepth",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                return f != null ? (int)f.GetValue(w) : 0;
+            }
+            catch { return 0; }
         }
 
         /// <summary>把改动的像素上传到 GPU（Unity 只能整体上传，约 3~5ms）</summary>

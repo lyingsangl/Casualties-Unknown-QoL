@@ -271,7 +271,7 @@ namespace RshLib
                 {
                     typeof(UtilsCreatePatch), typeof(ItemSetupPatch), typeof(SpawnAutofillPatch),
                     typeof(LootPoolRebuildPatch), typeof(TraderStockPatch), typeof(GunSetupPatch), typeof(GunFirePatch),
-                    typeof(TemplatePatch), typeof(InstantiateReturnTrace), typeof(RichModifierGuard), typeof(MpRollbackSeedPatch), typeof(FreshRunSeedResetPatch), typeof(SlotDeleteCleanupPatch), typeof(SaveSnapshotOnSavePatch), typeof(TalkerNreGuard), typeof(AutoChargerTalkerBodyFix)
+                    typeof(TemplatePatch), typeof(InstantiateReturnTrace), typeof(RichModifierGuard), typeof(MpRollbackSeedPatch), typeof(FreshRunSeedResetPatch), typeof(SlotDeleteCleanupPatch), typeof(SaveSnapshotOnSavePatch), typeof(TalkerNreGuard), typeof(AutoChargerTalkerBodyFix), typeof(QuickPickupClientFix), typeof(BodyUseItemNreGuard)
                 };
                 foreach (var pt in patches)
                 {
@@ -2747,6 +2747,127 @@ namespace RshLib
         {
             try { WorldSnapshotTick.SaveNow(); }
             catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 存档时保存失败: " + e.Message); }
+        }
+    }
+
+    /// <summary>
+    /// Together 的 Body.UseItem 前置里有未判空访问：
+    ///     if (ItemSync.TryGetSyncInfo(item, out var si2)) { if (item.Stats.usable) ... }
+    /// 当物品的 Stats 为空（某些模组物品）时抛 NullReferenceException，
+    /// 经 PlayerCamera.HandleDragging → TryPerformRadialAction 每帧刷屏。
+    ///
+    /// 只吞 NullReferenceException，其它异常照抛。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class BodyUseItemNreGuard
+    {
+        private static float _lastLog;
+
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("Body");
+                if (t == null) return null;
+
+                foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                {
+                    if (m.Name != "UseItem") continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType.Name == "Item") return m;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        [HarmonyFinalizer]
+        private static Exception Finalizer(Exception __exception)
+        {
+            if (__exception is NullReferenceException)
+            {
+                if (Time.unscaledTime - _lastLog > 30f)
+                {
+                    _lastLog = Time.unscaledTime;
+                    Plugin.Log?.LogWarning("[RshLib] 已拦截一次 Body.UseItem 空引用（Together 判定缺失，30 秒内只记一次）");
+                }
+                return null;
+            }
+            return __exception;
+        }
+    }
+
+    /// <summary>
+    /// 让 CUQuickPickup 在联机客户端也能用。
+    ///
+    /// Together 的物品同步：
+    ///   Body.PickUpItem  → Postfix 里对客户端调 MoveCommit.SubmitLive(item)  ✓ 会同步
+    ///   Container.LoadItem → 只在 is_inside_TryPerformInventoryAction 为 true 时登记同步
+    ///
+    /// CUQuickPickup.SmartPickup 优先走容器（bestContainer.LoadItem），标志为 false，
+    /// 所以客户端拾取完全不通知主机，表现就是"按了没反应"。
+    ///
+    /// 这里在客户端改成优先 body.PickUpItem（进背包），背包满才退回原逻辑。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class QuickPickupClientFix
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("CUQuickPickup.Plugin");
+                return t?.GetMethod("SmartPickup", BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            catch { return null; }
+        }
+
+        private static bool IsClientOnly()
+        {
+            try
+            {
+                var net = AccessTools.TypeByName("Together.Net");
+                if (net == null) return false;
+
+                // 字段与属性都试，取不到就当作「不是客户端」，走原逻辑更安全
+                bool ReadBool(string name)
+                {
+                    var f = net.GetField(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    if (f != null) return (bool)f.GetValue(null);
+                    var pr = net.GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    if (pr != null) return (bool)pr.GetValue(null);
+                    throw new MissingMemberException(name);
+                }
+
+                return ReadBool("IsRunning") && !ReadBool("IsServer");
+            }
+            catch { return false; }
+        }
+
+        [HarmonyPrefix]
+        private static bool Prefix(object __0, object __1, ref bool __result)
+        {
+            try
+            {
+                if (!IsClientOnly()) return true;      // 单人 / 主机走原逻辑
+
+                var body = __0 as Body;
+                var item = __1 as Item;
+                if (body == null || item == null) return true;
+
+                // 背包有空位就正常拾取：Together 会 SubmitLive 通知主机
+                var slot = body.FirstEmptySlot();
+                if (slot.HasValue)
+                {
+                    body.PickUpItem(item, slot.Value, false);
+                    __result = true;
+                    return false;
+                }
+            }
+            catch { }
+            return true;    // 背包满或无 Body，退回原逻辑
         }
     }
 
