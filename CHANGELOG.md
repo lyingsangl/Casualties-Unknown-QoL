@@ -153,3 +153,9 @@ Registration and reliability issues found while building the content mods:
   （握手回执 `CU-7K4`、两仓库 Git 状态、游戏本体研究交接包、判读口径与边界）。
 - `AGENTS.md` 通信协议节改为文件式优先；`tasks.json` 写入 CU-0001~0004 真实任务；
   `decisions.md` 追加通道调整与多线程立项决策。
+
+### 04:24 修订：防截断语义
+- 澄清「md 不行就 txt」的真实原因：**Markdown 长文本会被截断，txt 不会**。
+  `.txt` 升为权威正本、`.md` 降为阅读副本，冲突以 txt 为准；来信也优先 txt。
+- 同步修订 `communication/README.md`、`AGENTS.md` 通信节、首封回复的 md/txt 与
+  研究侧快捷副本、`decisions.md`。

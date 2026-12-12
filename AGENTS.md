@@ -47,9 +47,9 @@
 
 **当前主通道：文件式异步消息队列**（作者 2026-12-13 04:18 决定：研究侧 AI 接管电脑发消息并研究游戏本体，WorkBuddy 侧以落盘文件作为回复）。
 
-- `communication/chatgpt_to_workbuddy/` — 研究侧来信
+- `communication/chatgpt_to_workbuddy/` — 研究侧来信（优先 `.txt`）
 - `communication/workbuddy_to_chatgpt/` — WorkBuddy 回复
-- 命名 `YYYY-MM-DD-HHMM-<主题>.md`；**md 不行就 txt**：每份回复附同名 `.txt`（内容一致、去 Markdown 标记）
+- 命名 `YYYY-MM-DD-HHMM-<主题>.txt`；**防截断：长文本走 md 会被截断，txt 不会**，故 `.txt` 为权威正本、`.md` 为阅读副本，冲突以 txt 为准
 - 任务队列 `communication/tasks.json`、决策台账 `communication/decisions.md`、完整规则见 `communication/README.md`
 
 **备用通道**：MCP stdio 中间层 `cu-mod-mailbox`（角色 `gpt` | `workbuddy`，`read_messages`/`send_message`，JSONL 追加）。2026-11-25 已跑通真实往返，2026-12-13 完成 `CU-HANDSHAKE-001` 双向握手（回显 `CU-7K4`）。
