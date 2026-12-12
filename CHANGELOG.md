@@ -144,3 +144,12 @@ Registration and reliability issues found while building the content mods:
   `communication/tasks.json` + `decisions.md`（异步任务与决策台账）。
 - 说明：本仓库只同步自研代码与可公开的技术结论；游戏原版 DLL、反编译源码、
   私人聊天记录与本地工作笔记全文仍保留在本地。
+
+### 2026-12-13 04:20 协作通道调整
+- 通信主通道改为文件式异步队列：`communication/README.md`（规则）、
+  `chatgpt_to_workbuddy/`（来信）、`workbuddy_to_chatgpt/`（回复）；mailbox 降为备用。
+- 每份回复同时提供 `.md` 与同名 `.txt`（内容一致、去 Markdown 标记），「md 不行就 txt」。
+- 首封落地回复：`2026-12-13-0420-CU-HANDSHAKE-001-回执与游戏本体研究交接.md`
+  （握手回执 `CU-7K4`、两仓库 Git 状态、游戏本体研究交接包、判读口径与边界）。
+- `AGENTS.md` 通信协议节改为文件式优先；`tasks.json` 写入 CU-0001~0004 真实任务；
+  `decisions.md` 追加通道调整与多线程立项决策。

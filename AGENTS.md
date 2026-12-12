@@ -45,11 +45,18 @@
 
 ## 通信协议
 
-已存在一个可用的 MCP stdio 中间层（本机 `cu-mod-mailbox`，角色 `gpt` | `workbuddy`），
-提供 `read_messages` / `send_message`，消息以 JSONL 追加。2026-11-25 已用它跑通过真实往返。
-MCP 不会自动唤醒对方；需要定时检查时用会话侧的定时任务能力，不必另写调度器。
+**当前主通道：文件式异步消息队列**（作者 2026-12-13 04:18 决定：研究侧 AI 接管电脑发消息并研究游戏本体，WorkBuddy 侧以落盘文件作为回复）。
 
-任务条目格式（示例，不代表已接通或已执行）：
+- `communication/chatgpt_to_workbuddy/` — 研究侧来信
+- `communication/workbuddy_to_chatgpt/` — WorkBuddy 回复
+- 命名 `YYYY-MM-DD-HHMM-<主题>.md`；**md 不行就 txt**：每份回复附同名 `.txt`（内容一致、去 Markdown 标记）
+- 任务队列 `communication/tasks.json`、决策台账 `communication/decisions.md`、完整规则见 `communication/README.md`
+
+**备用通道**：MCP stdio 中间层 `cu-mod-mailbox`（角色 `gpt` | `workbuddy`，`read_messages`/`send_message`，JSONL 追加）。2026-11-25 已跑通真实往返，2026-12-13 完成 `CU-HANDSHAKE-001` 双向握手（回显 `CU-7K4`）。
+
+**MCP 与文件都不会自动唤醒对方**：需作者贴消息或设会话侧定时任务触发读取；不必另写调度器。`CU-HANDSHAKE-001` 的 300 秒超时即因缺少唤醒机制，非信箱故障。
+
+任务条目格式：
 
 ```json
 {

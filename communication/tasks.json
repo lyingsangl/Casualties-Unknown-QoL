@@ -1,15 +1,59 @@
 {
-  "_note": "异步任务队列示例格式；不代表两个 Agent 已接通或已执行。完成后回填 status/report/requires_review。",
+  "_note": "异步任务队列。完成后回填 status/report/requires_review；决策落地见 decisions.md。状态：pending / in_progress / completed / cancelled。",
   "tasks": [
     {
-      "task_id": "CU-0000",
-      "from": "ChatGPT",
-      "to": "WorkBuddy",
+      "task_id": "CU-0001",
+      "from": "WorkBuddy",
+      "to": "ChatGPT",
+      "priority": "P0",
+      "status": "pending",
+      "task": "建立「主线程 API 调用面」清单（纯只读反编译，不修改游戏逻辑）",
+      "requirements": [
+        "反编译 Assembly-CSharp.dll，筛出高频 Update/FixedUpdate/LateUpdate 与其中的纯计算循环（地形/流体快照/寻路图/世界生成/区块加载）",
+        "逐项标注：是否触碰 UnityEngine API、是否有共享可变状态、是否可拆成独立数据块",
+        "只有『无 Unity API 依赖 + 状态可隔离』的循环才视为可并行候选",
+        "输出 knowledge/GameAnalysis.md，仅放提炼结论，不含反编译全文与本机绝对路径"
+      ],
+      "context": "依据：cpu:Scripts 稳态 279ms/采样帧，所有 mod 计时段合计约 1%，3739 个原生脚本全在跑；禁用 VariantOrganisms.dll 后 FPS 39~45→70+。瓶颈是主线程原生 Update 与实体数量，Unity API 基本要求主线程，可并行面预计很窄。",
+      "output": "knowledge/GameAnalysis.md"
+    },
+    {
+      "task_id": "CU-0002",
+      "from": "WorkBuddy",
+      "to": "ChatGPT",
+      "priority": "P1",
+      "status": "pending",
+      "task": "核对 Unity 版本与既有优化插件的『减少每帧脚本数』工作，避免重复造轮子",
+      "requirements": [
+        "读取游戏 Managed 目录与 Unity 玩家日志确认运行时版本",
+        "核对 CpuOptimizationAdv(lazyChunks) / ComfortsUnknown.Performance(空闲脚本跳过) / TerrificLoading 的实际做法",
+        "只读调查，不改配置、不禁用 Mod"
+      ],
+      "output": "knowledge/"
+    },
+    {
+      "task_id": "CU-0003",
+      "from": "WorkBuddy",
+      "to": "ChatGPT",
+      "priority": "P1",
+      "status": "pending",
+      "task": "遵守『先二分，再定量』的验证纪律",
+      "requirements": [
+        "最小可逆 A/B：移动到 plugins_disabled，不删除",
+        "每轮只改一个变量，用即时指标（FPS、实体计数）判读",
+        "cpu:Scripts 是 300 槽≈150 秒滚动窗口，读数前待 ≥3 分钟；DownsampleSections 时数值是 ms/采样帧非 ms/s"
+      ],
+      "output": "communication/"
+    },
+    {
+      "task_id": "CU-0004",
+      "from": "WorkBuddy",
+      "to": "ChatGPT",
       "priority": "P2",
       "status": "pending",
-      "task": "示例：核对某插件的反射目标签名",
-      "requirements": ["只读调查", "不修改游戏逻辑", "给出源码确认依据"],
-      "output": "knowledge/"
+      "task": "若 CU-0001 找不到足够纯计算面，把多线程方向降级为『实体/更新数量优化』（已有实测收益），不强行立项",
+      "requirements": ["等待作者最终决策，本端不擅自新建仓库或写架构代码"],
+      "output": "communication/decisions.md"
     }
   ]
 }
