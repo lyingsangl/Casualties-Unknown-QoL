@@ -130,3 +130,17 @@ Registration and reliability issues found while building the content mods:
 | Quality requirements showed `cqopiate` | `CraftingQuality` names carry no `cq` prefix | use `"opiate"` |
 | Player configs kept old defaults | BepInEx never updates an existing cfg | validate and correct values at startup |
 | Trader stock ignored custom guns | `ItemLootPool` is built once at startup | rebuild the pool after registering items |
+
+## 2026-12-13
+
+- 同步本地权威源码：CrosshairLite / DietDrug / GunPack / HealthBarLite /
+  IlmeniteExtraction / MiniMapLite / RecipeBan / RshLibCompat 的 `.cs` 更新；
+  CuGuard 改为拆分版（`Guards.cs` + `Plugin.cs`，补 `UnityEngine.UI` / `Newtonsoft.Json` 引用）。
+- 新增 5 个自研插件源码：`DoktorZh`（IL 层 Ldstr 汉化）、`ItemBrowser`、`RecipeFilter`、
+  `NpcHudOpt`（头顶 HUD 降频实验）、`ThunderLogDump`（读 Thunder Sections 写日志）。
+  后两者为排查期诊断工具，现已停用，源码保留供复盘。
+- 新增 `AGENTS.md`（跨 AI 协同入口：角色分工、必读清单、规范摘要、通信协议、边界）、
+  `knowledge/性能排查结论.md`（定量结论与判读口径）、
+  `communication/tasks.json` + `decisions.md`（异步任务与决策台账）。
+- 说明：本仓库只同步自研代码与可公开的技术结论；游戏原版 DLL、反编译源码、
+  私人聊天记录与本地工作笔记全文仍保留在本地。

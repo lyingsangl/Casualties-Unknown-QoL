@@ -22,7 +22,7 @@ using UnityEngine;
 
 namespace DietDrug
 {
-    [BepInPlugin("com.local.dietdrug", "药物扩展", "21.6.0")]
+    [BepInPlugin("com.local.dietdrug", "药物扩展", "22.7.1")]
     [BepInDependency("net.cucorelib", BepInDependency.DependencyFlags.HardDependency)]
     public class Plugin : BaseUnityPlugin
     {
@@ -64,6 +64,16 @@ namespace DietDrug
         internal static readonly string[] MetaConcBottles = { "metadrug_bottle_conc_a", "metadrug_bottle_conc_b", "metadrug_bottle_conc_g" };
 
         internal const float ConcFactor = 10f;   // 10mL 浓缩液 = 100mL 普通液
+
+        // 商人/世界产出的"满瓶"版本：100mL，无配方（不可合成）
+        internal const string DietConcFull = "dietdrug_bottle_conc_full";
+        internal const string FlushConcFull = "flushdrug_bottle_conc_full";
+        internal static readonly string[] MetaConcFulls =
+            { "metadrug_bottle_conc_full_a", "metadrug_bottle_conc_full_b", "metadrug_bottle_conc_full_g" };
+
+        /// <summary>满瓶浓缩药的生成权重：1 = 普通，0.15 = 整个世界约 15% 概率出一瓶</summary>
+        private const float NormalFullWeight = 1f;
+        private const float FlushFullWeight = 0.15f;   // 排脂剂：罕见
 
         private static float _lastWaterLog = -1f;
 
@@ -108,6 +118,14 @@ namespace DietDrug
             "metabodrug_energy", "metabodrug_sport", "metabodrug_coffee"
         };
 
+        /// <summary>α / β / ω 的统一配色（液体、药瓶贴图、药瓶名字都用这一份）</summary>
+        internal static readonly Color[] MetaColors =
+        {
+            new Color(0.68f, 0.38f, 0.95f),   // α 紫
+            new Color(0.32f, 0.68f, 0.98f),   // β 蓝
+            new Color(0.66f, 0.40f, 0.16f)    // ω 棕
+        };
+
         internal static ConfigEntry<float> DietDuration, DietWeightLoss, DietThirst, WeightFloor;
         internal static ConfigEntry<bool> FreezeDrain;
         internal static ConfigEntry<bool> EnableTestDrugs;
@@ -119,6 +137,8 @@ namespace DietDrug
         internal static ConfigEntry<bool> PanelUnits;
         internal static bool FromBottle;   // 由瓶装服用时置位，跳过补水
         internal static ConfigEntry<float> MetaDuration, MetaEnergy, MetaStamina, MetaAdrenaline;
+        internal static ConfigEntry<string> HungerMode;
+        internal static ConfigEntry<float> ExtraKcalPerSec, KcalPerHunger, SatietyCap;
         internal static ConfigEntry<float> MetaThirst, MetaHunger, MetaWeight, MetaOverdoseBrain, MetaSweat, MetaFatWater;
         internal static ConfigEntry<bool> UsePhysicalSweat;
         internal static ConfigEntry<float> FatRecovery;
@@ -130,6 +150,10 @@ namespace DietDrug
         {
             Logger = base.Logger;
             Instance = this;
+
+            // 药效视觉提示（镜头边缘晕影）。如果用起来觉得挡界面，可以关掉。
+            EffectVignette.Enabled = Config.Bind("通用", "VignetteEnabled", true,
+                "服药后镜头边缘淡色晕影。关闭后没有任何画面遮挡。");
 
             DietDuration = Config.Bind("减肥药", "DurationSeconds", 480f, "100mL 剂量的持续秒数（按毫升等比缩放）");
             DietWeightLoss = Config.Bind("减肥药", "WeightLossPerSecond", 0.00625f, "每秒体重下降（kg）");
@@ -163,28 +187,63 @@ namespace DietDrug
             FatFraction = Config.Bind("新陈代谢剂", "WeightLossFatFraction", 0.25f,
                 "减重中属于纯脂肪的比例（兽人体质：毛发/爪/骨骼占比高，脂肪偏少）。1kg 脂肪≈1.07kg 水。");
             MetaFatWater = Config.Bind("新陈代谢剂", "FatOxidationWaterPerSecond", 0.35f, "脂肪氧化产水（抵扣口渴，最多为出汗量的 80%）");
-            MetaHunger = Config.Bind("新陈代谢剂", "HungerDrainPerSecond", 0.04f, "每秒饥饿流失");
+            MetaHunger = Config.Bind("新陈代谢剂", "HungerDrainPerSecond", 0.04f,
+                "固定模式下的每秒饥饿流失（HungerMode=Fixed 时生效）。");
+            HungerMode = Config.Bind("新陈代谢剂", "HungerMode", "Energy",
+                "Energy = 按能量守恒计算（脂肪供能抵扣饥饿）；Fixed = 使用 HungerDrainPerSecond。");
+            ExtraKcalPerSec = Config.Bind("新陈代谢剂", "ExtraMetabolismKcalPerSecond", 0.6f,
+                "维持高代谢状态额外消耗的能量（千卡/秒）。");
+            KcalPerHunger = Config.Bind("新陈代谢剂", "KcalPerHungerPoint", 20f,
+                "1 点饥饿对应多少千卡（一餐约 50 点 ≈ 1000 千卡）。");
+            SatietyCap = Config.Bind("新陈代谢剂", "SatietyCapPerSecond", 0.05f,
+                "脂肪供能过剩时，饥饿最多每秒回升多少点（防止瞬间回满）。");
             MetaWeight = Config.Bind("新陈代谢剂", "WeightLossPerSecond", 0.00613f, "每秒体重下降（脂肪燃烧，与出汗失水无关）");
             MetaOverdoseBrain = Config.Bind("新陈代谢剂", "OverdoseBrainLossPerSecond", 0.03f, "过量时每秒脑健康损失");
             MetaSweat = Config.Bind("新陈代谢剂", "SweatPerSecond", 4.0f, "每秒出汗量（湿度上升，需大于 3.2 才能抵消无毛时的衰减），到 25 即停");
 
             SanitizeConfig();
+            // 尽早注册液体：联机模组（Together）在初始化时会快照 Liquids.Registry，
+            // 若我们晚于它注册，同步我们药瓶里的液体就会 KeyNotFoundException。
+            try
+            {
+                if (Liquids.Registry != null)
+                {
+                    RegisterDrugs();
+                    _liquidsReady = true;
+                    Logger.LogInfo("[早期注册] 药液已注册（联机同步需要）");
+                }
+            }
+            catch (Exception e) { Logger.LogWarning("[早期注册] 失败，稍后重试: " + e.Message); }
+
             gameObject.AddComponent<WeightSync>();
             RegisterSettingLocale();
             // 自动压弹已迁到 AmmoPress 模组
 
-            // 商人日志补丁（必须显式 PatchAll，否则类上的 [HarmonyPatch] 不会生效）
+            // 逐个 PatchAll 并各自 try/catch：一个补丁目标找不到不会中断整批
+            var h = new Harmony("com.local.dietdrug.traderlog");
+            PatchOne(h, typeof(TraderInventoryPatch));
+            PatchOne(h, typeof(SaveLoadGuardPatch));
+            PatchOne(h, typeof(SettingsEntryPatch));
+            PatchOne(h, typeof(MiniBarrelLiquidPatch));
+            PatchOne(h, typeof(BarrelAddLiquidPatch));
+            RegisterConsoleCommands();
+            StartCoroutine(WatchLanguage());          // 语言切换后重刷名字/描述
+            StartCoroutine(PurgeBottlesFromPools());  // 确保未浓缩药瓶不进掉落池
+            StartCoroutine(Init());
+        }
+
+        /// <summary>单独应用一个补丁类，失败只影响它自己</summary>
+        private void PatchOne(Harmony h, Type t)
+        {
             try
             {
-                var h = new Harmony("com.local.dietdrug.traderlog");
-                h.PatchAll(typeof(TraderInventoryPatch));
-                h.PatchAll(typeof(SettingsEntryPatch));
-                h.PatchAll(typeof(MiniBarrelLiquidPatch));
-                Logger.LogInfo("商人库存日志补丁已应用");
+                h.PatchAll(t);
+                Logger.LogInfo("补丁应用成功: " + t.Name);
             }
-            catch (Exception e) { Logger.LogWarning("商人日志补丁失败: " + e.Message); }
-            RegisterConsoleCommands();
-            StartCoroutine(Init());
+            catch (Exception e)
+            {
+                Logger.LogWarning("补丁应用失败 " + t.Name + ": " + e.Message);
+            }
         }
 
         /// <summary>
@@ -236,6 +295,7 @@ namespace DietDrug
                 ConsoleCommandRegistry.Register("pooldump", "pooldump [分类] 打印掉落池内容与枪械是否在内", (string[] a) => DumpPool(a));
                 ConsoleCommandRegistry.Register("traders", "列出场景中全部商人的货架（含 Mod 枪标记）", (string[] a) => DumpAllTraders());
                 ConsoleCommandRegistry.Register("cleanup", "清除全图容器里的测试药液（test_weight_*）", (string[] a) => CleanTestLiquids());
+                ConsoleCommandRegistry.Register("drugpurge", "清除全图容器里本模组的药液（联机前/卸载前必做）", (string[] a) => PurgeOwnLiquids());
                 // 空格形式保留为备用
                 ConsoleCommandRegistry.Register("Wl", "药物：Wl diet | Wl flush | Wl meta <a|b|w>", (string[] a) => WlCommand(a));
                 ConsoleCommandRegistry.Register("Tl", "测试药：Tl diet | Tl flush | Tl meta", (string[] a) => TlCommand(a));
@@ -248,6 +308,8 @@ namespace DietDrug
             catch (Exception e) { Logger.LogWarning("注册控制台命令失败: " + e.Message); }
         }
 
+        private static bool _liquidsReady;
+
         private IEnumerator Init()
         {
             float waited = 0f;
@@ -258,11 +320,154 @@ namespace DietDrug
             }
             Logger.LogInfo("世界数据已就绪（等待 " + Mathf.RoundToInt(waited) + " 秒），开始注册");
 
-            RegisterDrugs();
+            if (!_liquidsReady)
+            {
+                RegisterDrugs();
+                _liquidsReady = true;
+            }
             RegisterBottles();
+            RefreshBottleIcons();
             // 弹壳收集器与自动压弹已迁移到独立模组 AmmoPress
             yield return new WaitForSeconds(1f);
             RegisterRecipes();
+        }
+
+
+        // ---------------- 英文适配 ----------------
+
+        /// <summary>当前语言是否为英文</summary>
+        internal static bool IsEnglish
+        {
+            get
+            {
+                try
+                {
+                    var n = Locale.currentLang?.name ?? "";
+                    return n.IndexOf("english", StringComparison.OrdinalIgnoreCase) >= 0
+                        || n.IndexOf("en-", StringComparison.OrdinalIgnoreCase) == 0;
+                }
+                catch { return false; }
+            }
+        }
+
+        private static readonly Dictionary<string, string> EnNames = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            { "减肥药",                 "Diet Drug" },
+            { "排脂剂",                 "Fat Flusher" },
+            { "新陈代谢剂·α（能量）",   "Metabolism Booster α (Energy)" },
+            { "新陈代谢剂·β（运动）",   "Metabolism Booster β (Sport)" },
+            { "新陈代谢剂·ω（咖啡）",   "Metabolism Booster ω (Coffee)" },
+            { "减肥药·浓缩",            "Diet Drug (Concentrated)" },
+            { "排脂剂·浓缩",            "Fat Flusher (Concentrated)" },
+            { "代谢剂·浓缩·",           "Metabolism Booster (Conc.) " },
+            { "测试药·减肥",            "Test Drug (Diet)" },
+            { "测试药·排脂",            "Test Drug (Flush)" },
+            { "测试药·代谢",            "Test Drug (Metabolism)" },
+
+            { "减肥药瓶",               "Bottle of Diet Drug" },
+            { "排脂剂瓶",               "Bottle of Fat Flusher" },
+            { "代谢剂瓶·α（能量）",     "Bottle of Metabolism Booster α" },
+            { "代谢剂瓶·β（运动）",     "Bottle of Metabolism Booster β" },
+            { "代谢剂瓶·ω（咖啡）",     "Bottle of Metabolism Booster ω" },
+            { "减肥药瓶·浓缩",          "Concentrated Diet Drug" },
+            { "排脂剂瓶·浓缩",          "Concentrated Fat Flusher" },
+            { "减肥药瓶·浓缩（满）",    "Concentrated Diet Drug (Full)" },
+            { "排脂剂瓶·浓缩（满）",    "Concentrated Fat Flusher (Full)" },
+            { "代谢剂瓶·浓缩",          "Concentrated Metabolism Booster" },
+            { "代谢剂瓶·浓缩α",         "Concentrated Metabolism Booster α" },
+            { "代谢剂瓶·浓缩β",         "Concentrated Metabolism Booster β" },
+            { "代谢剂瓶·浓缩ω",         "Concentrated Metabolism Booster ω" },
+        };
+
+        private static readonly Dictionary<string, string> EnDescs = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            { "减肥药",               "A weight-loss agent. 10 mL per dose, slows weight regain." },
+            { "排脂剂",               "Flushes body fat quickly. May cause nausea." },
+            { "新陈代谢剂·α（能量）", "Speeds up metabolism (energy drink base)." },
+            { "新陈代谢剂·β（运动）", "Speeds up metabolism (sport drink base)." },
+            { "新陈代谢剂·ω（咖啡）", "Speeds up metabolism (coffee base)." },
+            { "减肥药·浓缩",          "Ten times as potent; 10 mL equals 100 mL of the normal agent." },
+            { "排脂剂·浓缩",          "Ten times as potent; 10 mL equals 100 mL of the normal flush." },
+            { "代谢剂·浓缩·",         "Ten times as potent; 10 mL equals 100 mL of the normal booster." },
+            { "测试药·减肥",          "Test only: weight loss, no other effects." },
+            { "测试药·排脂",          "Test only: instant fat flush." },
+            { "测试药·代谢",          "Test only: metabolism boost." },
+        };
+
+        private struct RegEntry { public string zhName, enName, zhDesc, enDesc, hex; }
+        private static readonly Dictionary<string, RegEntry> _reg = new Dictionary<string, RegEntry>(StringComparer.Ordinal);
+
+        private static void Remember(string id, string zhName, string zhDesc, string hex = null)
+        {
+            string enName = EnNames.TryGetValue(zhName, out var n) ? n : zhName;
+            string enDesc = EnDescs.TryGetValue(zhName, out var d) ? d : "A custom medical consumable from the Diet Drug mod.";
+            _reg[id] = new RegEntry { zhName = zhName, enName = enName, zhDesc = zhDesc, enDesc = enDesc, hex = hex };
+        }
+
+        /// <summary>给显示名套上颜色（hex 为空则原样返回）</summary>
+        private static string WrapColor(string s, string hex)
+        {
+            return string.IsNullOrEmpty(hex) ? s : "<color=#" + hex + ">" + s + "</color>";
+        }
+
+        /// <summary>按当前语言重刷所有已注册的药液/药瓶文本</summary>
+        internal static void ApplyLanguage(bool en)
+        {
+            try
+            {
+                foreach (var kv in _reg)
+                {
+                    string nm = en ? kv.Value.enName : kv.Value.zhName;
+                    string ds = en ? kv.Value.enDesc : kv.Value.zhDesc;
+                    string colored = WrapColor(nm, kv.Value.hex);
+
+                    if (Item.GlobalItems != null && Item.GlobalItems.TryGetValue(kv.Key, out var info) && info != null)
+                    {
+                        info.fullName = colored;
+                        info.description = ds;
+                    }
+
+                    var dict = Locale.currentLang?.other;
+                    if (dict != null)
+                    {
+                        dict[kv.Key] = colored;
+                        dict[kv.Key + "dsc"] = ds;
+                    }
+                }
+                Logger.LogInfo("[语言] 已切换为" + (en ? "英文" : "中文") + "（" + _reg.Count + " 项）");
+            }
+            catch (Exception e) { Logger.LogWarning("[语言] 刷新失败: " + e.Message); }
+        }
+
+        private IEnumerator WatchLanguage()
+        {
+            bool last = IsEnglish;
+            Logger.LogInfo("[语言] 当前为" + (last ? "英文" : "中文") + "环境");
+            while (true)
+            {
+                yield return new WaitForSecondsRealtime(1f);
+                bool now = IsEnglish;
+                if (now == last) continue;
+                last = now;
+                ApplyLanguage(now);
+            }
+        }
+
+        /// <summary>英文环境下返回英文名，否则原样返回</summary>
+        private static string TrName(string zh)
+        {
+            if (!IsEnglish) return zh;
+            if (EnNames.TryGetValue(zh, out var en)) return en;
+            return zh;
+        }
+
+        /// <summary>英文环境下返回英文描述（没有对应条目时给一句通用说明）</summary>
+        private static string TrDesc(string zh, string nameZh)
+        {
+            if (!IsEnglish) return zh;
+            if (EnDescs.TryGetValue(nameZh, out var en)) return en;
+            if (EnDescs.TryGetValue(zh, out en)) return en;
+            return "A custom medical consumable from the Diet Drug mod.";
         }
 
         // ---------- 液体（原生 LiquidType） ----------
@@ -271,9 +476,9 @@ namespace DietDrug
         {
             AddLiquid(DietId, "减肥药", new Color(0.86f, 0.93f, 0.52f), DietDesc(), OnDietDrink);
             AddLiquid(FlushId, "排脂剂", new Color(0.78f, 0.72f, 0.30f), FlushDesc(), OnFlushDrink);
-            AddLiquid(MetabIds[0], "新陈代谢剂·α（能量）", new Color(0.62f, 0.36f, 0.88f), MetabDesc("能量饮料") + MetabFlavor(0), (ml, b) => OnMetaDrink(ml, b, 0));
-            AddLiquid(MetabIds[1], "新陈代谢剂·β（运动）", new Color(0.36f, 0.66f, 0.95f), MetabDesc("运动饮料") + MetabFlavor(1), (ml, b) => OnMetaDrink(ml, b, 1));
-            AddLiquid(MetabIds[2], "新陈代谢剂·ω（咖啡）", new Color(0.52f, 0.30f, 0.13f), MetabDesc("咖啡") + MetabFlavor(2), (ml, b) => OnMetaDrink(ml, b, 2));
+            AddLiquid(MetabIds[0], "新陈代谢剂·α（能量）", MetaColors[0], MetabDesc("能量饮料") + MetabFlavor(0), (ml, b) => OnMetaDrink(ml, b, 0));
+            AddLiquid(MetabIds[1], "新陈代谢剂·β（运动）", MetaColors[1], MetabDesc("运动饮料") + MetabFlavor(1), (ml, b) => OnMetaDrink(ml, b, 1));
+            AddLiquid(MetabIds[2], "新陈代谢剂·ω（咖啡）", MetaColors[2], MetabDesc("咖啡") + MetabFlavor(2), (ml, b) => OnMetaDrink(ml, b, 2));
 
             // 浓缩液：同样喝 10mL，效果按 10 倍计算（= 100mL 普通液）
             AddLiquid(DietConc, "减肥药·浓缩", new Color(0.55f, 0.72f, 0.25f),
@@ -283,7 +488,7 @@ namespace DietDrug
             for (int i = 0; i < 3; i++)
             {
                 int k = i;
-                AddLiquid(MetaConcs[i], "代谢剂·浓缩·" + "αβω"[i], new Color(0.45f, 0.26f, 0.72f),
+                AddLiquid(MetaConcs[i], "代谢剂·浓缩·" + "αβω"[i], Color.Lerp(MetaColors[i], Color.black, 0.18f),
                     ConcDesc("代谢剂"), (ml, b) => OnMetaDrink(DoseEquivalent(ml), b, k), valuePerLiter: 800f);
             }
 
@@ -328,8 +533,11 @@ namespace DietDrug
                     onDrink = drink
                 };
 
-                LocaleRegistry.Register("other", id, name);
-                LocaleRegistry.Register("other", id + "dsc", desc);
+                Remember(id, name, desc);
+                string _n = TrName(name);
+                string _d = TrDesc(desc, name);
+                LocaleRegistry.Register("other", id, _n);
+                LocaleRegistry.Register("other", id + "dsc", _d);
 
                 Logger.LogInfo("已注册液体: " + id + "（" + name + "）");
             }
@@ -368,48 +576,6 @@ namespace DietDrug
                 case 1: return "\n<color=#90caf9>┃β 型：显著提升移动速度与跳跃</color>";
                 default: return "\n<color=#ffcc80>┃ω 型：持续回复精力，抑制困倦</color>";
             }
-        }
-
-        // ---------- 弹壳收集器（原版 12 号霰弹盒的工业警戒色版本） ----------
-
-        private void RegisterShellCollector()
-        {
-            try
-            {
-                if (Item.GlobalItems.ContainsKey(ShellCollector)) return;
-                if (!Item.GlobalItems.ContainsKey("boxof12gauge"))
-                { Logger.LogWarning("找不到 boxof12gauge 模板"); return; }
-
-                var src = Item.GlobalItems["boxof12gauge"];
-                var info = new ItemInfo();
-                foreach (var f in typeof(ItemInfo).GetFields(BindingFlags.Public |
-                             BindingFlags.NonPublic | BindingFlags.Instance))
-                {
-                    try { f.SetValue(info, f.GetValue(src)); } catch { }
-                }
-
-                info.fullName = "弹壳收集器";
-                info.description =
-                    "工业警戒色涂装的弹壳收纳盒，用来集中存放 12 号霰弹弹壳。\n" +
-                    "<color=#ffd54f>┃容量 120 发</color>\n" +
-                    "<color=#ffcc80>┃用 F 键标记后，附近的散装弹壳会自动装入</color>";
-                info.category = "tool";
-                info.weight = 0.4f;
-                info.value = 22;
-
-                ItemRegistry.Register(ShellCollector, info, HazardSprite());
-                Logger.LogInfo("已注册物品: " + ShellCollector + "（弹壳收集器）");
-
-                RecipeRegistry.Register(new Recipe
-                {
-                    INT = 3,
-                    category = Recipes.RecipeCategory.Tools,
-                    items = new List<RecipeItem> { Solid("plasticchunk") },
-                    result = new RecipeResult { id = ShellCollector, amount = 1, isLiquid = false, resultCondition = 1f }
-                });
-                Logger.LogInfo("配方：塑料块×1 → 弹壳收集器");
-            }
-            catch (Exception e) { Logger.LogError("注册弹壳收集器失败: " + e); }
         }
 
         /// <summary>把霰弹盒贴图染成工业警戒色（黄黑相间感）</summary>
@@ -457,67 +623,152 @@ namespace DietDrug
 
         // ---------- 药瓶（照止痛药结构，10 次用量） ----------
 
-        private void RegisterBottles()
+        internal static bool _bottlesRegistered;
+
+        /// <summary>
+        /// 读档前调用：存档里若有本模组的药瓶，必须先把物品定义注册好，
+        /// 否则 SaveSystem 创建实例时会空引用，读档中断（表现为回不到原来的层）。
+        /// </summary>
+        /// <summary>
+        /// 双保险：CUCoreLib 按 spawnFrequency=0 不会把药瓶加进池，
+        /// 但池子可能在我们注册前就已构建。进世界后反复清理一遍。
+        /// </summary>
+        private IEnumerator PurgeBottlesFromPools()
         {
+            string[] ids = { DietBottle, FlushBottle, MetaBottles[0], MetaBottles[1], MetaBottles[2] };
+
+            for (int round = 0; round < 10; round++)
+            {
+                yield return new WaitForSecondsRealtime(round == 0 ? 6f : 10f);
+                int removed = 0;
+                try
+                {
+                    if (ItemLootPool.pool != null)
+                        foreach (var list in ItemLootPool.pool.Values)
+                            foreach (var id in ids)
+                                removed += list.RemoveAll(x => string.Equals(x, id, StringComparison.OrdinalIgnoreCase));
+                }
+                catch { }
+
+                if (removed > 0)
+                    Logger.LogInfo("[生成] 已从掉落池移除未浓缩药瓶 " + removed + " 条");
+            }
+        }
+
+        internal static void EnsureBottlesRegistered()
+        {
+            if (_bottlesRegistered) return;
             try
             {
-                var src = Item.GlobalItems.ContainsKey("painkillers")
+                Plugin.Instance?.RegisterBottles();
+                _bottlesRegistered = true;
+            }
+            catch (Exception e) { Plugin.Logger.LogWarning("读档前补注册失败: " + e.Message); }
+        }
+
+        private void RegisterBottles()
+        {
+            if (_bottlesRegistered) return;
+            try
+            {
+                // 模板只用来复制"原版药瓶的通用字段"。物品表还没建立时用最小模板，
+                // 否则读档会因药瓶未注册而解析失败（存档里有药瓶时）。
+                var src = Item.GlobalItems != null && Item.GlobalItems.ContainsKey("painkillers")
                     ? Item.GlobalItems["painkillers"] as LiquidItemInfo : null;
-                if (src == null) { Logger.LogWarning("找不到止痛药模板，跳过药瓶注册"); return; }
+                if (src == null)
+                {
+                    Logger.LogWarning("止痛药模板不可用，使用最小模板注册药瓶");
+                    src = new LiquidItemInfo
+                    {
+                        category = "drug",
+                        value = 1,
+                        tags = "medicine",
+                        usable = true,
+                        combineable = true,
+                        usableOnLimb = true
+                    };
+                }
 
                 AddBottle(DietBottle, DietId, 10f, "减肥药瓶",
                     "浓缩的减肥药剂，装在标准的药物瓶里。\n" +
                     "<color=#91a7ff>┃每次服用 10mL，共 10 次</color>\n" +
-                    "<color=orange>味道像嚼了一口酸涩的树皮。</color>", src, new Color(0.72f, 0.86f, 0.42f));
+                    "<color=orange>味道像嚼了一口酸涩的树皮。</color>", src, new Color(0.72f, 0.86f, 0.42f),
+                    spawnFrequency: 0);      // 未浓缩药只以液体形式存在，不生成预装瓶
 
                 AddBottle(FlushBottle, FlushId, 10f, "排脂剂瓶",
                     "浓缩的排脂药剂，土黄色的浑浊液体。\n" +
                     "<color=#91a7ff>┃每次服用 10mL，共 10 次</color>\n" +
-                    "<color=orange>喝下去三秒后开始反胃。</color>", src, new Color(0.95f, 0.78f, 0.36f));
+                    "<color=orange>喝下去三秒后开始反胃。</color>", src, new Color(0.95f, 0.78f, 0.36f),
+                    spawnFrequency: 0);
 
-                var tints = new[] { new Color(0.62f, 0.36f, 0.88f), new Color(0.36f, 0.66f, 0.95f), new Color(0.60f, 0.36f, 0.18f) };
+                var tints = MetaColors;
                 string[] names = { "代谢剂瓶·α（能量）", "代谢剂瓶·β（运动）", "代谢剂瓶·ω（咖啡）" };
                 string[] srcName = { "能量饮料", "运动饮料", "咖啡" };
                 for (int i = 0; i < 3; i++)
                     AddBottle(MetaBottles[i], MetabIds[i], 10f, names[i],
                         "由" + srcName[i] + "浓缩而成的代谢加速药剂。\n" +
                         "<color=#91a7ff>┃每次服用 10mL，共 10 次</color>\n" +
-                        "<color=#c9a0ff>入口发烫，心跳会明显加快。</color>", src, tints[i]);
+                        "<color=#c9a0ff>入口发烫，心跳会明显加快。</color>", src, tints[i],
+                        spawnFrequency: 0);
 
                 // —— 浓缩瓶：瓶内只有 10mL，但每次服用 10mL 即等于 100mL 普通液 ——
                 AddBottle(DietConcBottle, DietConc, 10f, "减肥药瓶·浓缩",
                     "火源浓缩过的减肥药，只剩十分之一体积，效力不变。\n" +
                     "<color=#ffd54f>┃每次服用 10mL，等于 100mL 普通减肥药</color>\n" +
                     "<color=#ffcc80>┃喝空后瓶子会自动销毁</color>", src,
-                    new Color(0.55f, 0.72f, 0.25f), 10f);
+                    new Color(0.55f, 0.72f, 0.25f), 10f, 0, "pills");
 
                 AddBottle(FlushConcBottle, FlushConc, 10f, "排脂剂瓶·浓缩",
                     "火源浓缩过的排脂剂，只剩十分之一体积，效力不变。\n" +
                     "<color=#ffd54f>┃每次服用 10mL，等于 100mL 普通排脂剂</color>\n" +
                     "<color=#ffcc80>┃喝空后瓶子会自动销毁</color>", src,
-                    new Color(0.60f, 0.52f, 0.12f), 10f);
+                    new Color(0.60f, 0.52f, 0.12f), 10f, 0, "pills");
 
                 string[] concNames = { "代谢剂瓶·浓缩α", "代谢剂瓶·浓缩β", "代谢剂瓶·浓缩ω" };
                 Color[] concTints =
                 {
-                    new Color(0.62f, 0.36f, 0.88f),   // α 紫
-                    new Color(0.36f, 0.66f, 0.95f),   // β 蓝
-                    new Color(0.60f, 0.36f, 0.18f)    // ω 棕
+                    Color.Lerp(MetaColors[0], Color.black, 0.18f),
+                    Color.Lerp(MetaColors[1], Color.black, 0.18f),
+                    Color.Lerp(MetaColors[2], Color.black, 0.18f)
                 };
                 for (int i = 0; i < 3; i++)
                     AddBottle(MetaConcBottles[i], MetaConcs[i], 10f, concNames[i],
                         "火源浓缩过的代谢剂，只剩十分之一体积，效力不变。\n" +
                         "<color=#ffd54f>┃每次服用 10mL，等于 100mL 普通代谢剂</color>\n" +
                         "<color=#ffcc80>┃喝空后瓶子会自动销毁</color>", src,
-                        concTints[i], 10f);
+                        concTints[i], 10f, 0, "pills");
+
+                // —— 满瓶版：商人/世界出售，100mL，没有配方 ——
+                AddBottle(DietConcFull, DietConc, 10f, "减肥药瓶·浓缩（满）",
+                    "火源浓缩过的减肥药，整瓶 100mL。每次服用 10mL，等于 100mL 普通减肥药。\n" +
+                    "<color=#ffd54f>┃每瓶 10 剂，喝空后自动销毁</color>", src,
+                    new Color(0.55f, 0.72f, 0.25f), 100f, NormalFullWeight, "pills");
+
+                AddBottle(FlushConcFull, FlushConc, 10f, "排脂剂瓶·浓缩（满）",
+                    "火源浓缩过的排脂剂，整瓶 100mL。每次服用 10mL，等于 100mL 普通排脂剂。\n" +
+                    "<color=#ffd54f>┃每瓶 10 剂，喝空后自动销毁</color>", src,
+                    new Color(0.60f, 0.52f, 0.12f), 100f, FlushFullWeight, "pills");
+
+                for (int i = 0; i < 3; i++)
+                    AddBottle(MetaConcFulls[i], MetaConcs[i], 10f, "代谢剂瓶·浓缩" + "αβω"[i] + "（满）",
+                        "火源浓缩过的代谢剂，整瓶 100mL。每次服用 10mL，等于 100mL 普通代谢剂。\n" +
+                        "<color=#ffd54f>┃每瓶 10 剂，喝空后自动销毁</color>", src,
+                        concTints[i], 100f, NormalFullWeight, "pills");
+
+                _bottlesRegistered = true;
             }
             catch (Exception e) { Logger.LogError("注册药瓶失败: " + e); }
         }
 
         private void AddBottle(string id, string liquidId, float perUse, string name, string desc,
-            LiquidItemInfo template, Color tint, float contentsMl = 100f)
+            LiquidItemInfo template, Color tint, float contentsMl = 100f, float spawnFrequency = -1f,
+            string drinkSound = null)
         {
-            if (Item.GlobalItems.ContainsKey(id)) { Logger.LogInfo("药瓶已存在，跳过: " + id); return; }
+            if (Item.GlobalItems != null && Item.GlobalItems.ContainsKey(id))
+            {
+                Logger.LogInfo("药瓶已存在，跳过: " + id);
+                return;
+            }
 
             var info = new LiquidItemInfo();
             // 反射复制模板的全部字段（避免遗漏未知语义字段）
@@ -529,8 +780,11 @@ namespace DietDrug
                 try { f.SetValue(info, f.GetValue(template)); } catch { }
             }
 
-            info.fullName = name;
-            info.description = desc;
+            string hex = ColorUtility.ToHtmlStringRGB(tint);
+            Remember(id, name, desc, hex);
+            info.fullName = WrapColor(TrName(name), hex);
+            info.description = TrDesc(desc, name);
+            info.autoFill = false;          // 原版所有液体容器都是 false：不被随机灌装
             info.weight = 0.1f;
             info.combineable = true;
             info.usable = true;
@@ -541,14 +795,31 @@ namespace DietDrug
                 var wc = item.GetComponent<WaterContainerItem>();
                 if (wc == null) return;
                 FromBottle = true;                 // 瓶装版不提供运动饮料级补水
-                try { wc.Drink(body, perUse); }
+                try
+                {
+                    wc.Drink(body, perUse);
+                    if (!string.IsNullOrEmpty(drinkSound))
+                    {
+                        try { Sound.Play(drinkSound, body.transform.position); } catch { }
+                    }
+                }
                 finally { FromBottle = false; }
             };
 
-            ItemRegistry.Register(id, info, TintedBottle(tint));
+            // 未显式指定频率时按 0 处理（不生成），避免默认值 1 让它意外进掉落池
+            float freq = spawnFrequency >= 0f ? spawnFrequency : 0f;
+            var icon = TintedBottle(tint);
+            ItemRegistry.Register(id, info, icon, freq);
+
+            // 早期注册时贴图可能还没加载（icon == null），记下规格，物品表就绪后补一次
+            _bottleSpecs[id] = new BottleSpec { info = info, tint = tint, freq = freq };
             LocaleRegistry.Register("other", id + "dsc", desc);
             Logger.LogInfo("已注册药瓶: " + id + "（" + name + "，每次 " + perUse + "mL）");
         }
+
+        private struct BottleSpec { public LiquidItemInfo info; public Color tint; public float freq; }
+        private static readonly Dictionary<string, BottleSpec> _bottleSpecs =
+            new Dictionary<string, BottleSpec>(StringComparer.Ordinal);
 
         private static Sprite _baseBottle;
 
@@ -582,8 +853,70 @@ namespace DietDrug
         }
 
         /// <summary>把瓶子贴图整体染色（保留明暗，用于区分三种药）</summary>
+        /// <summary>
+        /// 早期（读档前）注册时贴图可能未加载，图标会是空的。
+        /// 物品表就绪后按记录重注册一次，拿到正确颜色的瓶子贴图。
+        /// </summary>
+        private static System.Collections.IDictionary _registeredItems;
+        private static bool _registeredItemsTried;
+
+        /// <summary>读 CUCoreLib 已注册信息里的 Icon；取不到时返回 null（视为未知）</summary>
+        private static object PeekIcon(string id)
+        {
+            try
+            {
+                if (!_registeredItemsTried)
+                {
+                    _registeredItemsTried = true;
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        Type t = null;
+                        try { t = asm.GetType("CUCoreLib.Registries.ItemRegistry"); } catch { }
+                        if (t == null) continue;
+                        var f = t.GetField("RegisteredItems",
+                            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public |
+                            System.Reflection.BindingFlags.Static);
+                        _registeredItems = f?.GetValue(null) as System.Collections.IDictionary;
+                        if (_registeredItems != null) break;
+                    }
+                }
+                if (_registeredItems == null || !_registeredItems.Contains(id)) return null;
+
+                var info = _registeredItems[id];
+                var p = info?.GetType().GetProperty("Icon");
+                return p?.GetValue(info);
+            }
+            catch { return null; }
+        }
+
+        private void RefreshBottleIcons()
+        {
+            if (BaseBottle() == null || _bottleSpecs.Count == 0) return;
+
+            int n = 0;
+            foreach (var kv in _bottleSpecs)
+            {
+                try
+                {
+                    // 已经有图标就不动它（避免无意义的模板缓存清理与联机广播）
+                    if (PeekIcon(kv.Key) != null) continue;
+
+                    var sprite = TintedBottle(kv.Value.tint);
+                    if (sprite == null) continue;
+                    ItemRegistry.Register(kv.Key, kv.Value.info, sprite, kv.Value.freq);
+                    n++;
+                }
+                catch { }
+            }
+            if (n > 0) Logger.LogInfo("[药瓶] 图标已补上 " + n + " 个");
+        }
+
+        private static readonly Dictionary<Color, Sprite> _tintCache = new Dictionary<Color, Sprite>();
+
         private static Sprite TintedBottle(Color tint)
         {
+            if (_tintCache.TryGetValue(tint, out var cached) && cached != null) return cached;
+
             var baseSprite = BaseBottle();
             if (baseSprite == null) return null;
 
@@ -617,8 +950,10 @@ namespace DietDrug
                 copy.filterMode = tex.filterMode;
                 copy.wrapMode = tex.wrapMode;
 
-                return Sprite.Create(copy, new Rect(0, 0, w, h), new Vector2(0.5f, 0.5f),
-                                     baseSprite.pixelsPerUnit, 0, SpriteMeshType.FullRect);
+                var made = Sprite.Create(copy, new Rect(0, 0, w, h), new Vector2(0.5f, 0.5f),
+                                         baseSprite.pixelsPerUnit, 0, SpriteMeshType.FullRect);
+                _tintCache[tint] = made;
+                return made;
             }
             catch (Exception e)
             {
@@ -652,6 +987,8 @@ namespace DietDrug
             });
         }
 
+        private static float _lastFlushAt = -999f;
+
         private static void OnFlushDrink(float ml, Body body)
         {
             float f = Mathf.Clamp(ml / 100f, 0.05f, 3f);
@@ -659,37 +996,52 @@ namespace DietDrug
             Hydrate(body, ml);
             DrugState.Dose(FlushId, 300f * f, ml, 0.02f);
 
-            // 立即催吐（原生调用）
-            try { body.vomiter.Vomit(); Plugin.Logger.LogInfo("已触发原生呕吐"); }
-            catch (Exception e) { Plugin.Logger.LogWarning("呕吐调用失败: " + e.Message); }
-
-            // 1.2 秒后再喷一次血雾：本作血液是黄色的，视觉上像被排出的油脂
-            try
+            // 催吐：每 60 秒只允许一次，避免一口一吐（100mL 瓶子会连吐 10 次）
+            bool firstDose = Time.time - _lastFlushAt > 60f;
+            if (firstDose)
             {
-                if (Plugin.Instance != null)
-                    Plugin.Instance.StartCoroutine(BloodSpray(body, 1.2f));
+                _lastFlushAt = Time.time;
+                try
+                {
+                    // 本作血液是黄色，所以用「吐血」= 黄色呕吐物，保留这一种
+                    body.vomiter.VomitBlood();
+                    // 两个计时器都清零，避免原版 Update 追加第二次呕吐
+                    var t = body.vomiter.GetType();
+                    var vf = t.GetField("vomitTime", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var bf = t.GetField("bloodVomitTime", BindingFlags.NonPublic | BindingFlags.Instance);
+                    vf?.SetValue(body.vomiter, 0f);
+                    bf?.SetValue(body.vomiter, 0f);
+                    Plugin.Logger.LogInfo("已触发黄色呕吐（原生 VomitBlood）");
+                }
+                catch (Exception e) { Plugin.Logger.LogWarning("呕吐调用失败: " + e.Message); }
             }
-            catch (Exception e) { Plugin.Logger.LogWarning("血雾触发失败: " + e.Message); }
+            else Plugin.Logger.LogInfo("距上次催吐不足 60 秒，本次不再呕吐");
+
+            // 黄色呕吐物由原生 VomitBlood 提供，不再额外喷血雾（否则又是两次）
 
             // 减重集中在呕吐瞬间（原生呕吐本身不减重），其余消耗压低，
             // 避免和 Vomit() 自带的 happiness-2.5 / hunger-17 / thirst-10 叠得太狠
             // 走游戏自己的 Eat()，与水芦莓、汉堡增减重完全同一条路径
             float before = DrugMath.GetWeightOffset(body);
-            try { DrugMath.AddWeight(body, -1.6f * f); }
+            try { if (firstDose) DrugMath.AddWeight(body, -1.6f * f); }
             catch (Exception e) { Plugin.Logger.LogWarning("Eat 调用失败: " + e.Message); }
             DrugMath.SyncVisual(body, 0.01f);             // 立刻对齐界面值
             float after = DrugMath.GetWeightOffset(body);
             Plugin.Logger.LogInfo("体重偏移 " + before.ToString("F2") + " → " + after.ToString("F2") + "（目标 -" + (1.2f * f).ToString("F2") + "）");
 
-            DrugMath.AddThirst(body, -4f * f);
-            DrugMath.AddHappiness(body, 1.5f * f);
+            // 水分随呕吐一次性结算（原版 Vomit() 自身已扣 10 水合，这里只补差额）
+            if (firstDose)
+            {
+                DrugMath.AddThirst(body, -12f * f);
+                DrugMath.AddHappiness(body, 1.5f * f);
+            }
 
             EffectRunner.Run(FlushId, body, 300f * f, (b, dt, t) =>
             {
                 DrugState.TickOverdose(b, FlushId, dt);
                 DrugMath.AddWeight(b, -0.0063f * dt);
                 DrugMath.SyncVisual(b, 0.01f);
-                DrugMath.AddThirst(b, -0.45f * dt);
+                DrugMath.AddThirst(b, -0.02f * dt);   // 仅残留轻微口干，不再按 0.45/秒狂扣
             });
         }
 
@@ -707,15 +1059,52 @@ namespace DietDrug
             catch (Exception e) { Plugin.Logger.LogWarning("VomitBlood 失败: " + e.Message); }
         }
 
+        /// <summary>
+        /// 饥饿结算（能量守恒）：
+        ///   净消耗 = 基础代谢消耗 + 维持高代谢的额外消耗 - 脂肪氧化提供的能量
+        /// 全部换算成"饥饿点/秒"。脂肪供能大于需求时，净值为负 → 饥饿回升（有上限）。
+        /// </summary>
+        private static void ApplyHungerTick(Body b, float dt)
+        {
+            try
+            {
+                if (Plugin.HungerMode.Value != "Energy")
+                {
+                    DrugMath.AddHunger(b, -Plugin.MetaHunger.Value * dt);
+                    return;
+                }
+
+                // 原版基础代谢：1/23 点/秒
+                const float baseline = 1f / 23f;
+
+                // 脂肪供能（千卡/秒）
+                float kgPerSec = Plugin.MetaWeight.Value * (Plugin.PanelUnits.Value ? 1f : 0.34f);
+                float fatKcal = kgPerSec * Mathf.Clamp01(Plugin.FatFraction.Value) * 9000f;
+
+                float extraPoints = Plugin.ExtraKcalPerSec.Value / Mathf.Max(1f, Plugin.KcalPerHunger.Value);
+                float supplyPoints = fatKcal / Mathf.Max(1f, Plugin.KcalPerHunger.Value);
+
+                float net = baseline + extraPoints - supplyPoints;   // >0 为净消耗
+
+                // 回升限速
+                if (net < 0f) net = Mathf.Max(net, -Plugin.SatietyCap.Value);
+
+                DrugMath.AddHunger(b, -net * dt);
+            }
+            catch { }
+        }
+
         private static void OnMetaDrink(float ml, Body body, int variant = 0)
         {
             float f = Mathf.Clamp(ml / 100f, 0.05f, 3f);
             float dur = Plugin.MetaDuration.Value * f;
-            if (variant == 0) dur *= 1.25f;                  // α：持续更久
-            if (variant == 0) dur *= 1.25f;                  // α：持续更久
+            if (variant == 0) dur *= 1.25f;                  // α：持续更久（只乘一次）
             Plugin.Logger.LogInfo("饮用新陈代谢剂 " + ml.ToString("F0") + "mL");
             Hydrate(body, ml);
             DrugState.Dose("metabo", dur, ml, Plugin.MetaOverdoseBrain.Value);
+
+            // 镜头边缘淡蓝晕影：和原版兴奋剂的视觉提示一个意思，中心保持干净
+            EffectVignette.Show(new Color(0.32f, 0.68f, 0.98f), dur);
 
             // 能量/体力是每帧重算的派生值，直接加会被覆盖；
             // 改走游戏的 caffeinated 机制：能量消耗×0.55、体力恢复×2、体力消耗×0.25
@@ -768,7 +1157,7 @@ namespace DietDrug
                         "[代谢剂·水 {0:F0}s] 出汗 -{1:F3}/秒 ｜脂肪产水 +{2:F3}/秒 ｜净 {3:F3}/秒 ｜已累计 {4:F1} 水合",
                         t, sweatWater, fatWater, netWater, netWater * t));
                 }
-                DrugMath.AddHunger(b, -Plugin.MetaHunger.Value * dt);
+                ApplyHungerTick(b, dt);
                 DrugMath.AddWeight(b, -Plugin.MetaWeight.Value * dt);
                 DrugMath.SyncVisual(b, 0.01f);
                 DrugMath.KeepCaffeinated(b);
@@ -1302,6 +1691,60 @@ namespace DietDrug
         /// <summary>扫描并删除所有容器里的测试药液</summary>
         internal static void CleanTestLiquidsPublic() => CleanTestLiquids();
 
+        /// <summary>
+        /// 把全图容器里属于本模组的液体抽掉，换成水。
+        /// 用途：卸载/停用本模组，或在联机前清理，避免存档里留下对方模组没有的液体 id
+        /// （Together 同步时会 KeyNotFoundException，严重时原生崩溃）。
+        /// </summary>
+        internal static void PurgeOwnLiquids()
+        {
+            try
+            {
+                var mine = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    DietId, FlushId, DietConc, FlushConc,
+                    MetabIds[0], MetabIds[1], MetabIds[2],
+                    MetaConcs[0], MetaConcs[1], MetaConcs[2],
+                    TestDiet, TestFlush, TestMeta
+                };
+
+                var all = UnityEngine.Object.FindObjectsOfType<WaterContainerItem>();
+                int containers = 0, removed = 0;
+                float ml = 0f;
+
+                foreach (var w in all)
+                {
+                    if (w == null || w.stack == null) continue;
+                    bool touched = false;
+
+                    for (int i = w.stack.Count - 1; i >= 0; i--)
+                    {
+                        var st = w.stack[i];
+                        if (st == null || string.IsNullOrEmpty(st.liquidId)) continue;
+                        if (!mine.Contains(st.liquidId)) continue;
+
+                        ml += st.amount;
+                        w.stack.RemoveAt(i);
+                        removed++;
+                        touched = true;
+                    }
+
+                    if (touched)
+                    {
+                        // 抽掉后补一点水，避免容器变空导致 UI 异常
+                        if (w.stack.Count == 0)
+                            w.stack.Add(new LiquidStack("water", 10f));
+                        containers++;
+                    }
+                }
+
+                Logger.LogInfo("[drugpurge] 扫描 " + all.Length + " 个容器，清除 " + removed +
+                               " 处本模组药液（" + ml.ToString("F0") + "mL），涉及 " + containers + " 个容器");
+                Logger.LogInfo("[drugpurge] 完成。可以保存退出，然后停用本模组或进入联机。");
+            }
+            catch (Exception e) { Logger.LogWarning("[drugpurge] 失败: " + e.Message); }
+        }
+
         private static void CleanTestLiquids()
         {
             try
@@ -1581,7 +2024,9 @@ namespace DietDrug
             Plugin.DietBottle, Plugin.FlushBottle,
             Plugin.MetaBottles[0], Plugin.MetaBottles[1], Plugin.MetaBottles[2],
             Plugin.DietConcBottle, Plugin.FlushConcBottle,
-            Plugin.MetaConcBottles[0], Plugin.MetaConcBottles[1], Plugin.MetaConcBottles[2]
+            Plugin.MetaConcBottles[0], Plugin.MetaConcBottles[1], Plugin.MetaConcBottles[2],
+            Plugin.DietConcFull, Plugin.FlushConcFull,
+            Plugin.MetaConcFulls[0], Plugin.MetaConcFulls[1], Plugin.MetaConcFulls[2]
         };
 
         /// <summary>药瓶喝空后自动销毁（每 2 秒检查一次）</summary>
@@ -1690,8 +2135,145 @@ namespace DietDrug
     }
 
     /// <summary>按时长跑一段效果，自动处理实体销毁</summary>
+
+    /// <summary>
+    /// 服药后的镜头边缘染色提示（借鉴 HelldiversStim 的 VignetteRoutine）。
+    ///
+    /// 用 UGUI：独立 Canvas(ScreenSpaceOverlay, sortingOrder 32000) + Image + 运行时渐变 Sprite。
+    /// 不走 IMGUI —— 之前用 GUI.DrawTexture 会和存档管理器的 GUILayout 打架，
+    /// 每帧抛 ExitGUIException，帧率掉到个位数。
+    /// 不挂 GraphicRaycaster，raycastTarget=false，完全不接收点击。
+    /// </summary>
+    internal static class EffectVignette
+    {
+        internal static ConfigEntry<bool> Enabled;
+
+        private static Canvas _canvas;
+        private static UnityEngine.UI.Image _img;
+        private static VignetteHost _host;
+
+        private static Color _color = Color.white;
+        private static float _alpha;
+        private static float _until;
+
+        internal static void Show(Color c, float seconds = 3.5f)
+        {
+            try
+            {
+                if (Enabled != null && !Enabled.Value) return;
+                if (!InGame()) return;              // 主菜单 / 未进世界 一律不显示
+                if (!Ensure()) return;
+
+                _color = c;
+                _alpha = 0.18f;      // 更淡：只在边缘留一圈存在感，不压视野
+                _until = Time.unscaledTime + seconds;
+
+                _img.color = new Color(c.r, c.g, c.b, _alpha);
+                _img.enabled = true;
+            }
+            catch { }
+        }
+
+        /// <summary>由 VignetteHost.Update 推进淡出</summary>
+        internal static void Tick()
+        {
+            if (_img == null) return;
+
+            // 回到主菜单 / 世界卸载 → 立刻藏起来
+            if (!InGame()) { if (_img.enabled) _img.enabled = false; return; }
+            if (!_img.enabled) return;
+            if (Time.unscaledTime <= _until) return;
+
+            _alpha = Mathf.MoveTowards(_alpha, 0f, Time.unscaledDeltaTime * 0.5f);
+            _img.color = new Color(_color.r, _color.g, _color.b, _alpha);
+            if (_alpha <= 0.002f) _img.enabled = false;
+        }
+
+        /// <summary>是否处于游戏世界内（主菜单、读档界面都返回 false）</summary>
+        private static bool InGame()
+        {
+            try
+            {
+                var cam = PlayerCamera.main;
+                if (cam == null || cam.body == null) return false;
+                if (WorldGeneration.world == null) return false;
+                if (Time.timeScale <= 0f) return false;      // 暂停中
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static bool Ensure()
+        {
+            if (_img != null) return true;
+
+            var go = new GameObject("DietDrugVignetteCanvas");
+            UnityEngine.Object.DontDestroyOnLoad(go);
+
+            _canvas = go.AddComponent<Canvas>();
+            _canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            // 层级压到最低：盖在游戏画面上，但低于所有 UI（HUD、暂停菜单、存档管理器）
+            _canvas.sortingOrder = 1;
+
+            var child = new GameObject("Vignette");
+            child.transform.SetParent(go.transform, false);
+
+            var img = child.AddComponent<UnityEngine.UI.Image>();
+            img.raycastTarget = false;
+            img.type = UnityEngine.UI.Image.Type.Simple;
+            img.sprite = Sprite.Create(Gradient(), new Rect(0, 0, 128, 128), new Vector2(0.5f, 0.5f), 100f);
+
+            var rt = img.rectTransform;
+            rt.anchorMin = Vector2.zero;
+            rt.anchorMax = Vector2.one;
+            rt.offsetMin = Vector2.zero;
+            rt.offsetMax = Vector2.zero;
+
+            img.enabled = false;
+            _img = img;
+
+            _host = go.AddComponent<VignetteHost>();
+            return true;
+        }
+
+        private static Texture2D Gradient()
+        {
+            const int S = 256;
+            var tex = new Texture2D(S, S, TextureFormat.RGBA32, false) { name = "DietDrugVignette" };
+            float half = S * 0.5f;
+            var px = new Color32[S * S];
+
+            for (int y = 0; y < S; y++)
+            {
+                for (int x = 0; x < S; x++)
+                {
+                    float dx = (x + 0.5f - half) / half;
+                    float dy = (y + 0.5f - half) / half;
+                    float d = Mathf.Sqrt(dx * dx + dy * dy);   // 0 中心 → ~1.41 角
+
+                    // 内 90% 完全透明，只有屏幕最外一圈着色（对应绿圈）
+                    float a = Mathf.Clamp01((d - 0.90f) / 0.45f);
+                    a = a * a;                                  // 过渡柔和
+
+                    px[y * S + x] = new Color32(255, 255, 255, (byte)(a * 255f));
+                }
+            }
+
+            tex.SetPixels32(px);
+            tex.Apply();
+            tex.wrapMode = TextureWrapMode.Clamp;
+            return tex;
+        }
+
+        internal class VignetteHost : MonoBehaviour
+        {
+            private void Update() { EffectVignette.Tick(); }
+        }
+    }
+
     internal class EffectRunner : MonoBehaviour
     {
+
         // 记录冻结前的值：只抵消自然下降，玩家吃东西仍能提升
         private float _hungerRef = float.NaN;
         private float _thirstRef = float.NaN;
@@ -1830,17 +2412,26 @@ namespace DietDrug
     /// 抽完立刻放回——不影响配方、瓶子、饮用等任何正常使用。
     /// </summary>
     [HarmonyPatch]
+    /// <summary>
+    /// 迷你桶生成期间的标志位。Finalizer 保证即使生成过程抛异常也会复位，
+    /// 避免标志卡在 true 导致玩家之后自己灌药也被改写。
+    /// </summary>
+    [HarmonyPatch]
     internal static class MiniBarrelLiquidPatch
     {
-        private static readonly List<string> Excluded = new List<string>
+        // 迷你桶里不出现的液体：浓缩液（加工品）与测试药。
+        // 未浓缩药液和原版"高级兴奋剂"一样，允许作为普通液体被抽到。
+        internal static readonly List<string> Excluded = new List<string>
         {
             Plugin.DietConc, Plugin.FlushConc,
             Plugin.MetaConcs[0], Plugin.MetaConcs[1], Plugin.MetaConcs[2],
             Plugin.TestDiet, Plugin.TestFlush, Plugin.TestMeta
         };
 
-        private static readonly Dictionary<string, LiquidType> Saved = new Dictionary<string, LiquidType>();
-        private static bool _active;
+        /// <summary>排脂剂在迷你桶里的出现概率（0.2 = 抽到后 80% 换成别的原版液体）</summary>
+        internal const float FlushBarrelChance = 0.2f;
+
+        internal static bool Active;
 
         [HarmonyTargetMethod]
         private static MethodBase TargetMethod()
@@ -1854,37 +2445,107 @@ namespace DietDrug
         }
 
         [HarmonyPrefix]
-        private static void Prefix()
-        {
-            if (_active) return;
-            try
-            {
-                Saved.Clear();
-                foreach (var id in Excluded)
-                {
-                    if (Liquids.Registry.TryGetValue(id, out var lt))
-                    {
-                        Saved[id] = lt;
-                        Liquids.Registry.Remove(id);
-                    }
-                }
-                _active = true;
-            }
-            catch { }
-        }
+        private static void Prefix() { Active = true; }
 
         [HarmonyPostfix]
-        private static void Postfix()
+        private static void Postfix() { Active = false; }
+
+        [HarmonyFinalizer]
+        private static void Finalizer() { Active = false; }
+    }
+
+    /// <summary>
+    /// 迷你桶装液时过滤本模组药液。
+    /// 旧做法是临时从 Liquids.Registry 摘除——联机模组同一帧会读这张表，
+    /// 读不到就抛 KeyNotFoundException（Together.SyncInfo.SyncLiquidStack 崩溃）。
+    /// 现在表始终完整，只替换液体 id。
+    /// </summary>
+    [HarmonyPatch(typeof(WaterContainerItem), "AddLiquid")]
+    internal static class BarrelAddLiquidPatch
+    {
+        private static bool _logged;
+        private static bool _loggedFlush;
+
+        /// <summary>从原版液体里随机取一个（排除本模组药液与排脂剂）</summary>
+        private static string PickVanillaLiquid()
         {
-            if (!_active) return;
             try
             {
-                foreach (var kv in Saved) Liquids.Registry[kv.Key] = kv.Value;
-                Saved.Clear();
-                _active = false;
+                var pool = new List<string>();
+                foreach (var kv in Liquids.Registry)
+                {
+                    if (kv.Key == Plugin.FlushId) continue;
+                    if (MiniBarrelLiquidPatch.Excluded.Contains(kv.Key)) continue;
+                    pool.Add(kv.Key);
+                }
+                if (pool.Count > 0) return pool[UnityEngine.Random.Range(0, pool.Count)];
+            }
+            catch { }
+            return "water";
+        }
+
+        [HarmonyPrefix]
+        private static void Prefix(WaterContainerItem __instance, ref string liquidId)
+        {
+            if (!MiniBarrelLiquidPatch.Active) return;
+            try
+            {
+                if (string.IsNullOrEmpty(liquidId)) return;
+
+                // 只处理世界生成的迷你桶；玩家自己往容器里灌药不受影响
+                string holderId = null;
+                try
+                {
+                    var holderItem = __instance != null ? __instance.GetComponent<Item>() : null;
+                    holderId = holderItem != null ? holderItem.id : null;
+                }
+                catch { }
+                if (holderId != "minibarrel") return;
+
+                if (MiniBarrelLiquidPatch.Excluded.Contains(liquidId))
+                {
+                    liquidId = "water";
+                    if (!_logged)
+                    {
+                        _logged = true;
+                        Plugin.Logger.LogInfo("[迷你桶] 已拦截浓缩药液（替换为水）");
+                    }
+                    return;
+                }
+
+                // 排脂剂太容易捡到会破坏节奏：抽到后大概率换成别的原版液体
+                if (liquidId == Plugin.FlushId && UnityEngine.Random.value > MiniBarrelLiquidPatch.FlushBarrelChance)
+                {
+                    liquidId = PickVanillaLiquid();
+                    if (!_loggedFlush)
+                    {
+                        _loggedFlush = true;
+                        Plugin.Logger.LogInfo("[迷你桶] 排脂剂已降频（仅保留 " +
+                                              (MiniBarrelLiquidPatch.FlushBarrelChance * 100f).ToString("F0") + "%）");
+                    }
+                }
             }
             catch { }
         }
+    }
+
+    /// <summary>读档前确保药瓶已注册，避免存档里的药瓶重建失败</summary>
+    [HarmonyPatch]
+    internal static class SaveLoadGuardPatch
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            Type t = null;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                try { t = asm.GetType("SaveSystem"); if (t != null) break; } catch { }
+            }
+            return t?.GetMethod("TryLoadGame", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
+        }
+
+        [HarmonyPrefix]
+        private static void Prefix() { Plugin.EnsureBottlesRegistered(); }
     }
 
     /// <summary>把「启用测试用药」加进游戏自带的设置面板（游戏 分类）</summary>

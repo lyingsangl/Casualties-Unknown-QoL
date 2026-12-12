@@ -13,7 +13,7 @@ using UnityEngine;
 
 namespace CrosshairLite
 {
-    [BepInPlugin("com.local.crosshairlite", "Crosshair Lite", "1.4.0")]
+    [BepInPlugin("com.local.crosshairlite", "Crosshair Lite", "1.5.0")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ConfigEntry<bool> Enabled;
@@ -145,7 +145,7 @@ namespace CrosshairLite
                     ApplyCursorRule();
                     return;
                 }
-                _scanTimer = 0.4f;
+                _scanTimer = 0.8f;
 
                 ScanAndHide();
                 ApplyCursorRule();

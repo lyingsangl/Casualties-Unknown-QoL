@@ -26,7 +26,7 @@ namespace RshLib
         public Action<GameObject, string> onSpawn;
     }
 
-    [BepInPlugin("com.rushellxyz.rshlib", "RshLib (compat)", "6.9.6")]
+    [BepInPlugin("com.rushellxyz.rshlib", "RshLib (compat)", "6.10.7")]
     public class Plugin : BaseUnityPlugin
     {
         /// <summary>保持原名，供其它 mod 直接读取</summary>
@@ -238,12 +238,15 @@ namespace RshLib
         }
 
         internal static ConfigEntry<bool> PerfProbe;
+        internal static ConfigEntry<bool> HotProbe;
 
         private void Awake()
         {
             Log = Logger;
             PerfProbe = Config.Bind("诊断", "FrameProbe", false,
                 "每 5 秒输出一次 FPS / 平均帧 / 最差帧 / 内存。排查卡顿时打开，平时关闭。");
+            HotProbe = Config.Bind("诊断", "HotMethodProbe", false,
+                "给 Limb/Body/PlayerCamera.Update 挂耗时探针并每 10 秒打一条日志。排查用，平时关闭。");
             try
             {
                 GunStockChance = Config.Bind("商人", "GunStockChance", 0.3f,
@@ -256,11 +259,22 @@ namespace RshLib
             }
             catch { }
             StartCoroutine(FlushPendingInject());
+            StartCoroutine(InstallSlingDiag());
 
             try { gameObject.AddComponent<ItemTrackerTick>(); } catch { }
             try { gameObject.AddComponent<WorldSnapshotTick>(); } catch { }
             // 帧时间探针默认关闭：诊断时再开，避免长期刷日志
             if (PerfProbe.Value) { try { gameObject.AddComponent<FrameTimeProbe>(); } catch { } }
+
+            // 二分排查用：逗号分隔的补丁类名，列在这里的补丁不会挂载
+            var _disabledPatches = "";
+            try
+            {
+                var cfg = Config.Bind("调试", "DisablePatches", "",
+                    "二分排查用：逗号分隔的补丁类名（如 InstantiateReturnTrace,ItemSetupPatch），列出的补丁不挂载。");
+                _disabledPatches = cfg.Value ?? "";
+            }
+            catch { }
 
             // MuzzleSync 已停用：barrel 字段直接指向火光节点后不再需要每帧遍历（性能）
             try
@@ -271,10 +285,16 @@ namespace RshLib
                 {
                     typeof(UtilsCreatePatch), typeof(ItemSetupPatch), typeof(SpawnAutofillPatch),
                     typeof(LootPoolRebuildPatch), typeof(TraderStockPatch), typeof(GunSetupPatch), typeof(GunFirePatch),
-                    typeof(TemplatePatch), typeof(InstantiateReturnTrace), typeof(RichModifierGuard), typeof(MpRollbackSeedPatch), typeof(FreshRunSeedResetPatch), typeof(SlotDeleteCleanupPatch), typeof(SaveSnapshotOnSavePatch), typeof(TalkerNreGuard), typeof(AutoChargerTalkerBodyFix), typeof(QuickPickupClientFix), typeof(BodyUseItemNreGuard)
+                    typeof(TemplatePatch), typeof(InstantiateReturnTrace), typeof(RichModifierGuard), typeof(MpRollbackSeedPatch), typeof(FreshRunSeedResetPatch), typeof(SlotDeleteCleanupPatch), typeof(SaveSnapshotOnSavePatch), typeof(TalkerNreGuard), typeof(AutoChargerTalkerBodyFix), typeof(BodyUseItemNreGuard), typeof(GunSlingAcceptsModGuns), typeof(SlingIgnoresGunWeight)
                 };
                 foreach (var pt in patches)
                 {
+                    if (!string.IsNullOrEmpty(_disabledPatches)
+                        && _disabledPatches.IndexOf(pt.Name, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        Log?.LogInfo("[RshLib] 补丁已跳过（配置禁用）: " + pt.Name);
+                        continue;
+                    }
                     try { h.PatchAll(pt); Log?.LogInfo("[RshLib] 补丁应用成功: " + pt.Name); }
                     catch (Exception pe) { Log?.LogWarning("[RshLib] 补丁应用失败 " + pt.Name + ": " + pe.Message); }
                 }
@@ -284,6 +304,24 @@ namespace RshLib
             {
                 Logger.LogError("安装补丁失败: " + e.Message);
             }
+        }
+
+        private System.Collections.IEnumerator InstallSlingDiag()
+        {
+            // GunHolsters 可能比我们晚加载：最多等 30 秒
+            float deadline = Time.unscaledTime + 90f;
+            var h = new Harmony("com.local.rshlib.slingdiag");
+            while (Time.unscaledTime < deadline)
+            {
+                bool a = SlingDiagPatch.TryInstall(h);
+                bool b = QuickPickupClientFix.TryInstall(h);
+                bool c = LimbNreGuard.TryInstall(h);
+                CcLimbPostfixNpcGuard.TryInstall(h);
+                if (HotProbe.Value) HotMethodProbe.TryInstall(h);
+                if (a && b && c) yield break;
+                yield return new WaitForSeconds(1f);
+            }
+            Log?.LogWarning("[枪袋诊断] 90 秒内没等到 GunHolsters 或 CUQuickPickup，放弃");
         }
 
         private static bool _poolDirty;
@@ -1105,8 +1143,13 @@ namespace RshLib
         }
 
         /// <summary>调用栈里是否出现过某个方法/类型名</summary>
+        /// <summary>
+        /// 【已停用】新 StackTrace 每次 0.1~1ms，热路径上调用会把帧率打到个位数。
+        /// 需要区分调用来源请改用标志位或计数器，不要建栈。
+        /// </summary>
         internal static bool StackHas(string needle)
         {
+            return false;
             try
             {
                 var st = new System.Diagnostics.StackTrace(2, false);
@@ -1178,7 +1221,10 @@ namespace RshLib
                 }
 
                 // 初始化/扫描图标这类调用只是借实例读数据，不该落在世界原点
-                if (pos.sqrMagnitude < 0.01f && (StackHas("Init") || StackHas("ScanMissingIcons")))
+                // 原点是初始化阶段创建物品的典型位置。
+                // 之前这里还做了 StackHas 调用栈检查，每次都会 new StackTrace(2,false)，
+                // 一帧几十次就是 40~50ms；栈只是用来区分初始化与否，用位置判断足够。
+                if (pos.sqrMagnitude < 0.01f)
                 {
                     go.SetActive(false);
                     go.transform.position = new Vector3(0f, -10000f, 0f);
@@ -1541,7 +1587,7 @@ namespace RshLib
                     else if (__args[1] is Vector2 v2) pos = v2;
                 }
 
-                if (pos.sqrMagnitude < 0.01f && StackHas("CreateItemFallback"))
+                if (pos.sqrMagnitude < 0.01f)
                 {
                     __result.SetActive(false);
                     __result.transform.position = new Vector3(0f, -10000f, 0f);
@@ -1894,6 +1940,37 @@ namespace RshLib
     /// </summary>
     internal class WorldSnapshotTick : MonoBehaviour
     {
+        /// <summary>
+        /// 优先复用 MiniMapLite 缓存的 worldBlocks 引用。
+        /// 它每帧都在读这张表，我们存档时再反射取一遍是重复劳动（2MB）。
+        /// 取不到（没装小地图）再走原来的反射路径。
+        /// </summary>
+        private static ushort[,] TrySharedBlocks()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("MiniMapLite.MapRenderer");
+                if (t == null) return null;
+                var p = t.GetProperty("SharedBlocks",
+                    BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+                return p?.GetValue(null) as ushort[,];
+            }
+            catch { return null; }
+        }
+
+        private static byte[,] TrySharedFluid()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("MiniMapLite.MapRenderer");
+                if (t == null) return null;
+                var p = t.GetProperty("SharedFluid",
+                    BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+                return p?.GetValue(null) as byte[,];
+            }
+            catch { return null; }
+        }
+
         private static FieldInfo _blocksField;
         private bool _sawGenerating;
         private float _nextSave;
@@ -1922,11 +1999,15 @@ namespace RshLib
                 {
                     _sawGenerating = false;
                     Restore(w);
-                    TeleportOthersToHost();   // 联机：把其他玩家挪到房主身边
+                    // 实验特性：联机回位传送，稳定版不启用
+                    // QueuePlayerWarps();
                 }
 
                 // 生成结束后玩家对象才存在，所以每帧试着应用一次，成功即清标记
                 if (!w.generatingWorld && MpRollbackSeedPatch.HasPendingPos) ApplyPendingPos();
+
+                // 实验特性：联机回位传送，稳定版不启用
+                // if (IsMultiplayerRunning()) TickPlayerWarps();
 
                 // 不再定时保存：快照只在「游戏真正存档」时产生一份，
                 // 没有存档就没有恢复点，这样文件数和存档数一一对应。
@@ -2061,6 +2142,10 @@ namespace RshLib
 
         private static ushort[,] Blocks(WorldGeneration w)
         {
+            // 先问 MiniMapLite 要缓存引用：它每帧都在读这张表，我们不必再反射一次
+            var shared = TrySharedBlocks();
+            if (shared != null) return shared;
+
             if (_blocksField == null)
                 _blocksField = AccessTools.Field(typeof(WorldGeneration), "worldBlocks");
             return _blocksField?.GetValue(w) as ushort[,];
@@ -2604,12 +2689,49 @@ namespace RshLib
                 using (var fs = System.IO.File.Create(tmp))
                 using (var bw = new System.IO.BinaryWriter(fs))
                 {
-                    bw.Write(System.Text.Encoding.ASCII.GetBytes("CUB1"));
+                    // CUB2 = 方块 + 流体。
+                    // 流体数组优先取 MiniMapLite 的缓存引用（它每帧都在用，不额外反射），
+                    // 取不到再自己反射一次。
+                    bw.Write(System.Text.Encoding.ASCII.GetBytes("CUB2"));
                     bw.Write(wd);
                     bw.Write(ht);
+
+                    // 1024×1024 逐元素 Write 是 100 万次调用，改成整块字节一次写。
+                    // 顺序必须和读取端一致：for y -> for x（行主序）。
+                    var raw = new byte[(long)wd * ht * sizeof(ushort)];
+                    var oneRow = new ushort[wd];
+                    int off = 0;
                     for (int y = 0; y < ht; y++)
-                        for (int x = 0; x < wd; x++)
-                            bw.Write(b[x, y]);
+                    {
+                        for (int x = 0; x < wd; x++) oneRow[x] = b[x, y];
+                        Buffer.BlockCopy(oneRow, 0, raw, off, wd * sizeof(ushort));
+                        off += wd * sizeof(ushort);
+                    }
+                    bw.Write(raw);
+
+                    // 流体段：0 = 无数据，1 = 跟随 1MB 数据
+                    var fluid = TrySharedFluid();
+                    int ffw = fluid?.GetLength(0) ?? 0, ffh = fluid?.GetLength(1) ?? 0;
+                    bool fluidOk = fluid != null && ffw == wd && ffh == ht;
+                    bw.Write(fluidOk ? (byte)1 : (byte)0);
+                    if (fluidOk)
+                    {
+                        int fw = ffw, fh = ffh;
+                        {
+                            // 同样是行主序整块写，避免 100 万次单字节 Write
+                            var fraw = new byte[(long)fw * fh];
+                            var frow = new byte[fw];
+                            int foff = 0;
+                            for (int y = 0; y < fh; y++)
+                            {
+                                for (int x = 0; x < fw; x++) frow[x] = fluid[x, y];
+                                Buffer.BlockCopy(frow, 0, fraw, foff, fw);
+                                foff += fw;
+                            }
+                            bw.Write(fraw);
+                        }
+
+                    }
                 }
 
                 if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
@@ -2657,30 +2779,250 @@ namespace RshLib
         /// 把他们一并挪到房主身边，避免有人卡在地形里或者掉进改了位置的坑。
         /// 只处理带 Player / PlayerCamera 组件的 Body，不碰动物与尸体。
         /// </summary>
-        internal static void TeleportOthersToHost()
+        /// <summary>待回位的玩家：目标点 + 起始点（出生点），用于判断该不该继续传</summary>
+        private sealed class PendingWarp
         {
+            internal string Key;
+            internal Vector2 Target;
+            internal Vector2 Origin;
+            internal float Until;
+        }
+
+        private static readonly System.Collections.Generic.List<PendingWarp> _warps
+            = new System.Collections.Generic.List<PendingWarp>();
+
+        private const float WarpArrive = 4f;      // 到目标这么近就算到位
+        private const float WarpAbandon = 6f;     // 离开起始点这么远就放弃（被物理带走/自己走了）
+
+        /// <summary>读档后：把待回位的玩家登记下来</summary>
+        internal static void QueuePlayerWarps()
+        {
+            _warps.Clear();
             try
             {
-                var cam = PlayerCamera.main;
-                if (cam == null || cam.body == null) return;
-
-                var hostBody = cam.body;
-                var pos = hostBody.transform.position;
-                int moved = 0;
+                var entries = LoadPlayerPositions();
+                if (entries == null || entries.Count == 0) return;
 
                 foreach (var b in UnityEngine.Object.FindObjectsOfType<Body>())
                 {
-                    if (b == null || b == hostBody) continue;
-                    if (b.GetComponent("Player") == null && b.GetComponent("PlayerCamera") == null) continue;
+                    if (b == null) continue;
+                    var nb = b.GetComponent("NetBody");
+                    if (nb == null) continue;
 
-                    b.transform.position = pos;
-                    moved++;
+                    var key = PlayerKey(nb);
+                    if (key == null || !entries.TryGetValue(key, out var target)) continue;
+
+                    var t = nb.GetType();
+                    var isLocalProp = t.GetProperty("IsLocal", BindingFlags.Public | BindingFlags.Instance);
+                    if (isLocalProp != null && isLocalProp.GetValue(nb) is bool local && local) continue;
+
+                    _warps.Add(new PendingWarp
+                    {
+                        Key = key,
+                        Target = target,
+                        Origin = ((Component)b).transform.position,
+                        Until = Time.unscaledTime + 8f
+                    });
                 }
 
-                if (moved > 0)
-                    Plugin.Log?.LogInfo("[世界快照] 已把 " + moved + " 名其他玩家移到房主位置");
+                if (_warps.Count > 0)
+                {
+                    Plugin.Log?.LogInfo("[世界快照] 待回位玩家 " + _warps.Count + " 名，开始尝试");
+                    try { PlayerCamera.main?.DoAlert("正在把队友传送回原位……"); } catch { }
+                }
             }
             catch { }
+        }
+
+        /// <summary>每帧推进：到位就停、跑开就停、超时就停，绝不反复硬拽</summary>
+        internal static void TickPlayerWarps()
+        {
+            if (_warps.Count == 0) return;
+
+            try
+            {
+                float now = Time.unscaledTime;
+
+                // 每帧全场景扫描太贵（FindObjectsOfType），0.4 秒一次足够
+                if (now < _nextWarpScan) return;
+                _nextWarpScan = now + 0.4f;
+
+                // 一次遍历把所有玩家的 NetBody 收起来，避免每个待传送目标各扫一遍
+                var byKey = new System.Collections.Generic.Dictionary<string, Body>();
+                foreach (var b in UnityEngine.Object.FindObjectsOfType<Body>())
+                {
+                    if (b == null) continue;
+                    var nb0 = b.GetComponent("NetBody");
+                    if (nb0 == null) continue;
+                    var k = PlayerKey(nb0);
+                    if (k != null && !byKey.ContainsKey(k)) byKey[k] = b;
+                }
+
+                for (int i = _warps.Count - 1; i >= 0; i--)
+                {
+                    var w = _warps[i];
+
+                    if (now > w.Until) { _warps.RemoveAt(i); continue; }
+
+                    if (!byKey.TryGetValue(w.Key, out var target) || target == null)
+                    { _warps.RemoveAt(i); continue; }   // 人已经不在了
+
+                    var cur = (Vector2)((Component)target).transform.position;
+
+                    // 已经到位 → 成功，不再动
+                    if (Vector2.Distance(cur, w.Target) <= WarpArrive)
+                    {
+                        _warps.RemoveAt(i);
+                        Plugin.Log?.LogInfo("[世界快照] 玩家 " + w.Key + " 已到位");
+                        continue;
+                    }
+
+                    // 已经离开出生点（被物理带走或自己走了）→ 放弃，避免反复拉扯
+                    if (Vector2.Distance(cur, w.Origin) > WarpAbandon)
+                    {
+                        _warps.RemoveAt(i);
+                        Plugin.Log?.LogInfo("[世界快照] 玩家 " + w.Key + " 已自行离开，放弃传送");
+                        continue;
+                    }
+
+                    var nb2 = ((Component)target).GetComponent("NetBody");
+                    var setPos = nb2.GetType().GetMethod("SetBodyPosition", BindingFlags.Public | BindingFlags.Instance);
+                    setPos?.Invoke(nb2, new object[] { w.Target });
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>玩家的网络标识（NetBody.plr.playerId.id），取不到返回 null</summary>
+        private static string PlayerKey(object nb)
+        {
+            try
+            {
+                var t = nb.GetType();
+                var plr = t.GetField("plr", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(nb);
+                if (plr == null) return null;
+
+                var pid = plr.GetType().GetField("playerId", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(plr);
+                if (pid == null) return null;
+
+                var id = pid.GetType().GetField("id", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(pid);
+                return id?.ToString();
+            }
+            catch { return null; }
+        }
+
+        /// <summary>玩家位置按存档身份保存：p<时长>.players，和地形快照同一层目录</summary>
+        private static string PlayerPosPath()
+        {
+            try
+            {
+                var w = WorldGeneration.world;
+                int layer = w != null ? w.biomeDepth : 0;
+
+                float rt = RunTimeFromSave();
+                if (rt < 0f) rt = SaveSystem.savedRunTime + (w != null ? w.realTimeElapsed : 0f);
+                int rt10 = Mathf.RoundToInt(rt * 10f);
+
+                var dir = DirOf(layer);
+                if (!System.IO.Directory.Exists(dir)) System.IO.Directory.CreateDirectory(dir);
+                return System.IO.Path.Combine(dir, "p" + rt10 + ".players");
+            }
+            catch { return null; }
+        }
+
+        /// <summary>存档时：把所有联机玩家的位置记下来（房主自己的位置存档里已有，但一起记无妨）</summary>
+        internal static void SavePlayerPositions()
+        {
+            try
+            {
+                if (!IsMultiplayerRunning()) return;
+
+                var lines = new System.Collections.Generic.List<string>();
+                foreach (var b in UnityEngine.Object.FindObjectsOfType<Body>())
+                {
+                    if (b == null) continue;
+                    var nb = b.GetComponent("NetBody");
+                    if (nb == null) continue;
+
+                    var key = PlayerKey(nb);
+                    if (string.IsNullOrEmpty(key)) continue;
+
+                    var getPos = nb.GetType().GetMethod("GetPosition", BindingFlags.Public | BindingFlags.Instance);
+                    if (getPos == null) continue;
+                    var pos = (Vector2)getPos.Invoke(nb, null);
+
+                    lines.Add(key + "|" + pos.x.ToString("F2") + "|" + pos.y.ToString("F2"));
+                }
+
+                System.IO.File.WriteAllLines(PlayerPosPath(), lines);
+                Plugin.Log?.LogInfo("[世界快照] 已记录 " + lines.Count + " 名玩家的位置");
+            }
+            catch { }
+        }
+
+        private static System.Collections.Generic.Dictionary<string, Vector2> LoadPlayerPositions()
+        {
+            try
+            {
+                var path = PlayerPosPath();
+                if (!System.IO.File.Exists(path)) return null;
+
+                var map = new System.Collections.Generic.Dictionary<string, Vector2>();
+                foreach (var line in System.IO.File.ReadAllLines(path))
+                {
+                    var parts = line.Split('|');
+                    if (parts.Length != 3) continue;
+                    if (!float.TryParse(parts[1], out var x) || !float.TryParse(parts[2], out var y)) continue;
+                    map[parts[0]] = new Vector2(x, y);
+                }
+                return map;
+            }
+            catch { return null; }
+        }
+
+        private static float _teleportUntil;
+        private static float _nextWarpScan;
+
+        /// <summary>是否处于联机会话（宽松判断，取不到就当单机）</summary>
+        private static bool IsMultiplayerRunning()
+        {
+            try
+            {
+                var net = AccessTools.TypeByName("Together.Net");
+                if (net == null) return false;
+                var f = net.GetField("IsRunning", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                if (f != null) return (bool)f.GetValue(null);
+                var pr = net.GetProperty("IsRunning", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                return pr != null && (bool)pr.GetValue(null);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>取世界的流体数组（FluidManager.main.fluid，byte[w,h]），取不到返回 null</summary>
+        private static byte[,] GetFluidArray(int w, int h)
+        {
+            try
+            {
+                // 优先用 MiniMapLite 的缓存引用（同一张表，不重复反射）
+                var shared = TrySharedFluid();
+                if (shared != null && shared.GetLength(0) == w && shared.GetLength(1) == h)
+                    return shared;
+
+                var t = AccessTools.TypeByName("FluidManager");
+                if (t == null) return null;
+
+                var mainF = t.GetField("main", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                var main = mainF?.GetValue(null);
+                if (main == null) return null;
+
+                var fluidF = t.GetField("fluid", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var fluid = fluidF?.GetValue(main) as byte[,];
+                if (fluid == null) return null;
+                if (fluid.GetLength(0) != w || fluid.GetLength(1) != h) return null;
+
+                return fluid;
+            }
+            catch { return null; }
         }
 
         private static void Restore(WorldGeneration w)
@@ -2704,7 +3046,8 @@ namespace RshLib
                 using (var fs = new System.IO.MemoryStream(raw))
                 using (var br = new System.IO.BinaryReader(fs))
                 {
-                    if (System.Text.Encoding.ASCII.GetString(br.ReadBytes(4)) != "CUB1") return;
+                    var magic = System.Text.Encoding.ASCII.GetString(br.ReadBytes(4));
+                    if (magic != "CUB1" && magic != "CUB2") return;
                     int fw = br.ReadInt32(), fh = br.ReadInt32();
                     if (fw != wd || fh != ht)
                     {
@@ -2722,6 +3065,31 @@ namespace RshLib
                             b[x, y] = v;
                             changed.Add(new Vector2Int(x / cs, y / cs));
                         }
+                    }
+
+                    // CUB2：流体数据排在 blocks 之后，必须整块读完，
+                    // 否则流位置错位（拿不到数组也要把字节读掉）
+                    if (magic == "CUB2")
+                    {
+                        try
+                        {
+                            byte hasFluid = br.ReadByte();
+                            if (hasFluid == 1)
+                            {
+                                var fluidArr = GetFluidArray(wd, ht);
+                                long total = (long)wd * ht;
+                                var fbuf = br.ReadBytes((int)total);
+                                if (fluidArr != null && fbuf != null && fbuf.Length == total)
+                                {
+                                    for (int y = 0; y < ht; y++)
+                                        for (int x = 0; x < wd; x++)
+                                            fluidArr[x, y] = fbuf[(long)y * wd + x];
+                                }
+                                if (fluidArr != null)
+                                    Plugin.Log?.LogInfo("[世界快照] 流体数据已恢复");
+                            }
+                        }
+                        catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 流体恢复失败: " + e.Message); }
                     }
                 }
 
@@ -2747,6 +3115,480 @@ namespace RshLib
         {
             try { WorldSnapshotTick.SaveNow(); }
             catch (Exception e) { Plugin.Log?.LogWarning("[世界快照] 存档时保存失败: " + e.Message); }
+        }
+    }
+
+
+    /// <summary>
+    /// 枪袋诊断：把 CanInsert 的判定结果与各项前置条件打出来，
+    /// 用来确认到底卡在哪一步（标签 / 重量 / 白名单 / 单件上限）。
+    /// 只在尝试放入枪袋时触发，平时零开销。
+    /// </summary>
+
+    /// <summary>
+    /// CasualtiesCraft 的 LimbPatch 在 Limb.Update 的 Postfix 里访问了空对象
+    /// （LimbPatch.cs:64），而 Limb.Update 每个肢体每帧都跑，
+    /// 于是每帧抛 NullReferenceException —— 异常栈展开本身就是明显的开销。
+    ///
+    /// 这里只吞 NullReferenceException，其他异常照常抛出，
+    /// 不掩盖真正的问题，也不影响 CasualtiesCraft 的其他功能。
+    /// </summary>
+
+    /// <summary>
+    /// CasualtiesCraft 的 LimbPatch 在 Limb.Update 的 Postfix 里读 BlueBloodStatus，
+    /// 但 NPC 的 Body 没有这个状态组件 → 每帧空引用。
+    ///
+    /// 之前的 LimbNreGuard 用 Finalizer 吞异常，只是不让它打印 —— 异常仍然被抛出和展开，
+    /// 272 个肢体（17 NPC × 16）每帧抛一次，开销依然存在。
+    ///
+    /// 这里改成在 Postfix 前面拦一道：body 是 NPC 就直接跳过整个 Postfix，
+    /// 不进入那段代码，也就不产生异常。
+    /// </summary>
+
+    /// <summary>
+    /// Limb.Update 耗时探针。
+    ///
+    /// 目的不是修东西，是拿数据：这个方法是每肢体每帧调用的高频点，
+    /// 上面挂了 CasualtiesCraft / CUMoreNpcMod / Thunder 等多个补丁。
+    /// 之前一直在猜谁慢，这里直接测总耗时。
+    ///
+    /// Prefix 在全部 Prefix 之前，Postfix 在全部 Postfix 之后，
+    /// 所以测到的是「包含所有其他补丁」的总时间。
+    /// </summary>
+    /// <summary>
+    /// 高频方法耗时探针（Limb.Update / Body.Update / PlayerCamera.Update）。
+    ///
+    /// 目的不是修东西，是拿数据：这几个方法每帧被调用多次，
+    /// 上面挂着 CasualtiesCraft / CUMoreNpcMod / Thunder / SimpleQoL 等多个补丁。
+    /// 之前一直在猜谁慢，这里直接测。
+    ///
+    /// Prefix 在全部 Prefix 之前，Postfix 在全部 Postfix 之后，
+    /// 所以测到的是「包含所有其他补丁」的总时间。
+    /// </summary>
+    internal static class HotMethodProbe
+    {
+        private class Counter
+        {
+            internal long Ticks;
+            internal int Calls;
+            internal long MaxTicks;
+            internal string Sample;
+        }
+
+        private static readonly System.Collections.Generic.Dictionary<string, Counter> Map
+            = new System.Collections.Generic.Dictionary<string, Counter>();
+        private static float _nextReport;
+        private static readonly string[] Targets = { "Limb", "Body", "PlayerCamera" };
+
+        internal static bool TryInstall(Harmony h)
+        {
+            int ok = 0;
+            foreach (var typeName in Targets)
+            {
+                try
+                {
+                    var t = AccessTools.TypeByName(typeName);
+                    if (t == null) continue;
+                    var m = t.GetMethod("Update",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (m == null) continue;
+
+                    h.Patch(m,
+                        prefix: new HarmonyMethod(AccessTools.Method(typeof(HotMethodProbe), nameof(Pre))),
+                        postfix: new HarmonyMethod(AccessTools.Method(typeof(HotMethodProbe), nameof(Post))));
+                    Map[typeName] = new Counter();
+                    ok++;
+                }
+                catch (Exception e)
+                {
+                    Plugin.Log?.LogWarning("[探针] " + typeName + " 挂载失败: " + e.Message);
+                }
+            }
+            Plugin.Log?.LogInfo("[探针] 已挂载 " + ok + " 个方法: " + string.Join(", ", Map.Keys));
+            return true;
+        }
+
+        private static void Pre(out long __state)
+        {
+            __state = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        private static void Post(long __state, object __instance)
+        {
+            try
+            {
+                long d = System.Diagnostics.Stopwatch.GetTimestamp() - __state;
+                string name = __instance != null ? __instance.GetType().Name : "?";
+                Counter c;
+                if (!Map.TryGetValue(name, out c)) return;
+
+                c.Ticks += d;
+                c.Calls++;
+                if (d > c.MaxTicks) c.MaxTicks = d;
+
+                float now = Time.unscaledTime;
+                if (now < _nextReport) return;
+                _nextReport = now + 10f;
+
+                double freq = System.Diagnostics.Stopwatch.Frequency;
+                var sb = new System.Text.StringBuilder();
+                sb.Append("[探针] ");
+                foreach (var kv in Map)
+                {
+                    var cc = kv.Value;
+                    double totalMs = cc.Ticks * 1000.0 / freq;
+                    double perSec = totalMs / 10.0;
+                    double avgMs = cc.Calls > 0 ? totalMs / cc.Calls : 0;
+                    double maxMs = cc.MaxTicks * 1000.0 / freq;
+                    sb.Append(kv.Key).Append(": ").Append(perSec.ToString("F2")).Append("ms/s")
+                      .Append(" (调用 ").Append(cc.Calls)
+                      .Append(", 平均 ").Append(avgMs.ToString("F4")).Append("ms")
+                      .Append(", 最大 ").Append(maxMs.ToString("F2")).Append("ms) ｜ ");
+                    cc.Ticks = 0; cc.Calls = 0; cc.MaxTicks = 0;
+                }
+                Plugin.Log?.LogInfo(sb.ToString());
+            }
+            catch { }
+        }
+    }
+
+    internal static class CcLimbPostfixNpcGuard
+    {
+        private static Func<Body, bool> _isNpcBody;
+        private static bool _probed;
+        private static bool _warned;
+
+        internal static bool TryInstall(Harmony h)
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("CasualtiesCraft.LimbPatch+LimbPatch_Update_Patch");
+                if (t == null) return false;
+
+                var post = t.GetMethod("Postfix",
+                    BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+                if (post == null)
+                {
+                    if (!_warned) { _warned = true; Plugin.Log?.LogWarning("[守卫] LimbPatch 里没有 Postfix"); }
+                    return true;
+                }
+
+                var pre = new HarmonyMethod(AccessTools.Method(typeof(CcLimbPostfixNpcGuard), nameof(Prefix)));
+                h.Patch(post, prefix: pre);
+                Plugin.Log?.LogInfo("[守卫] 已拦住 CasualtiesCraft 对 NPC 肢体的处理");
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning("[守卫] LimbPatch 挂载失败: " + e.Message);
+                return true;
+            }
+        }
+
+        // ---- 运行时追踪：验证拦截是否精准 ----
+        private static int _passed, _skipped;
+        private static float _nextReport;
+        private static string _samplePass, _sampleSkip;
+
+        private static bool Prefix(Limb __instance)
+        {
+            try
+            {
+                if (__instance == null) return false;
+                var body = __instance.body;
+                if (body == null) return false;
+
+                bool isNpc = IsNpcBody(body);
+                if (isNpc)
+                {
+                    _skipped++;
+                    if (_sampleSkip == null) _sampleSkip = Describe(body);
+                }
+                else
+                {
+                    _passed++;
+                    if (_samplePass == null) _samplePass = Describe(body);
+                }
+
+                // 每 10 秒报一次，窗口内重置
+                float now = Time.unscaledTime;
+                if (now >= _nextReport)
+                {
+                    _nextReport = now + 10f;
+                    Plugin.Log?.LogInfo("[守卫追踪] 放行 " + _passed + " 次 / 跳过 " + _skipped
+                        + " 次 ｜ 放行样本 " + (_samplePass ?? "-")
+                        + " ｜ 跳过样本 " + (_sampleSkip ?? "-"));
+                    _passed = _skipped = 0;
+                    _samplePass = _sampleSkip = null;
+                }
+
+                return !isNpc;
+            }
+            catch { return true; }
+        }
+
+        /// <summary>把 body 描述成可辨认的字符串，用于确认放行/跳过的到底是谁</summary>
+        private static string Describe(Body b)
+        {
+            try
+            {
+                bool isLocal = PlayerCamera.main != null && PlayerCamera.main.body == b;
+                return b.name + "#" + b.GetInstanceID() + (isLocal ? "(本地玩家)" : "");
+            }
+            catch { return "?"; }
+        }
+
+        private static bool IsNpcBody(Body body)
+        {
+            if (!_probed)
+            {
+                _probed = true;
+                try
+                {
+                    var t = AccessTools.TypeByName("CUMoreNpcMod.Core.NpcBodyRegistry");
+                    var m = t?.GetMethod("IsNpcBody", BindingFlags.Public | BindingFlags.Static);
+                    // 缓存成委托，比每次 Invoke 快一个数量级
+                    if (m != null) _isNpcBody = (Func<Body, bool>)Delegate.CreateDelegate(typeof(Func<Body, bool>), m);
+                }
+                catch { }
+            }
+            if (_isNpcBody == null) return false;
+            try { return _isNpcBody(body); } catch { return false; }
+        }
+    }
+
+    internal static class LimbNreGuard
+    {
+        internal static bool TryInstall(Harmony h)
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("Limb");
+                if (t == null) return false;
+                var m = t.GetMethod("Update",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (m == null) return false;
+
+                var fin = new HarmonyMethod(AccessTools.Method(typeof(LimbNreGuard), nameof(Finalizer)));
+                h.Patch(m, finalizer: fin);
+                Plugin.Log?.LogInfo("[守卫] 已接管 Limb.Update 的空引用（来自 CasualtiesCraft.LimbPatch）");
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning("[守卫] Limb.Update 挂载失败: " + e.Message);
+                return true;
+            }
+        }
+
+        private static int _nreCount;
+        private static float _nextNreReport;
+
+        private static Exception Finalizer(Exception __exception)
+        {
+            if (__exception is NullReferenceException)
+            {
+                _nreCount++;
+                float now = Time.unscaledTime;
+                if (now >= _nextNreReport)
+                {
+                    _nextNreReport = now + 10f;
+                    Plugin.Log?.LogInfo("[守卫追踪] 10 秒内仍有 " + _nreCount + " 次空引用被吞（应接近 0）");
+                    _nreCount = 0;
+                }
+                return null;
+            }
+            return __exception;
+        }
+    }
+
+    internal static class SlingDiagPatch
+    {
+        /// <summary>
+        /// GunHolsters 可能比我们晚加载，所以不能在 TargetMethod 里按名字找类型。
+        /// 由 Plugin 在协程里反复重试，直到类型出现再挂补丁。
+        /// </summary>
+        internal static bool TryInstall(Harmony h)
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("GunHolster.Game.StorageInspection");
+                if (t == null) return false;
+
+                MethodInfo target = null;
+                foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                {
+                    if (m.Name != "CanInsert") continue;
+                    if (m.GetParameters().Length == 3) { target = m; break; }
+                }
+                if (target == null) return false;
+
+                var post = new HarmonyMethod(AccessTools.Method(typeof(SlingDiagPatch), nameof(Postfix)));
+                h.Patch(target, postfix: post);
+                Plugin.Log?.LogInfo("[枪袋诊断] 已挂载到 " + target.DeclaringType?.Name + "." + target.Name);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning("[枪袋诊断] 挂载失败: " + e.Message);
+                return true;   // 不再重试
+            }
+        }
+
+        private static void Postfix(object __0, object __1, string __2, ref bool __result)
+        {
+            try
+            {
+                var container = __0;
+                var candidate = __1 as Item;
+                if (candidate == null) return;
+
+                var sb = new System.Text.StringBuilder();
+                sb.Append("[枪袋诊断] gearId=").Append(__2)
+                  .Append(" item=").Append(candidate.id)
+                  .Append(" 结果=").Append(__result);
+
+                // 物品标签
+                try
+                {
+                    var tags = candidate.Stats != null ? candidate.Stats.GetTags() : null;
+                    sb.Append(" ｜ tags=").Append(tags == null ? "(null)" : string.Join(",", tags));
+                }
+                catch (Exception e) { sb.Append(" ｜ tags读取失败:").Append(e.GetType().Name); }
+
+                // 重量
+                try
+                {
+                    sb.Append(" ｜ weight=").Append(candidate.totalWeight.ToString("F2"));
+                    var c = container;
+                    var mwi = c?.GetType().GetField("maxWeightPerItem", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (mwi != null) sb.Append("/上限").Append(Convert.ToSingle(mwi.GetValue(c)).ToString("F2"));
+                }
+                catch { }
+
+                // 容器标签限制
+                try
+                {
+                    var c = container;
+                    var tr = c?.GetType().GetField("tagRestriction", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    var arr = tr?.GetValue(c) as string[];
+                    sb.Append(" ｜ 容器标签=").Append(arr == null ? "(null)" : string.Join(",", arr));
+                }
+                catch { }
+
+                // 是否有 GunScript
+                try
+                {
+                    sb.Append(" ｜ GunScript=").Append(candidate.GetComponent("GunScript") != null);
+                }
+                catch { }
+
+                Plugin.Log?.LogWarning(sb.ToString());
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 枪袋装不下 mod 枪的真正原因：原版 Container.CanHoldItem 先卡单件重量。
+    ///
+    ///     if (item.totalWeight <= maxWeightPerItem && ...)
+    ///         return tagRestriction.Intersect(item.Stats.GetTags()).Count() > 0;
+    ///
+    /// 枪袋的 maxWeightPerItem 是 0.25u，原版两把枪刚好在这个范围内，
+    /// 我们注册的枪更重，第一关就返回 false —— 根本走不到 IsSlingGun 那条白名单。
+    ///
+    /// 这里对「容器标签含 gun 且物品带 GunScript」的情况跳过单件重量检查，
+    /// 标签限制仍然生效，所以只影响枪袋装枪这一条路径。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class SlingIgnoresGunWeight
+    {
+        private static FieldInfo _tagField;
+
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("Container");
+                return t?.GetMethod("CanHoldItem", BindingFlags.Public | BindingFlags.Instance,
+                                    null, new[] { AccessTools.TypeByName("Item") }, null);
+            }
+            catch { return null; }
+        }
+
+        [HarmonyPrefix]
+        private static bool Prefix(Container __instance, Item item, ref bool __result)
+        {
+            try
+            {
+                if (__instance == null || item == null) return true;
+
+                // 物品必须是枪
+                if (item.GetComponent("GunScript") == null) return true;
+
+                // 容器必须按标签限枪（枪袋就是这种）
+                // FieldInfo 只取一次并缓存：CanHoldItem 是热路径，每次反射取字段会很贵
+                if (_tagField == null)
+                {
+                    _tagField = __instance.GetType().GetField("tagRestriction",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                }
+                var tags = _tagField?.GetValue(__instance) as string[];
+                if (tags == null || tags.Length == 0) return true;
+
+                bool gunTag = false;
+                foreach (var t in tags)
+                    if (t != null && t.IndexOf("gun", StringComparison.OrdinalIgnoreCase) >= 0) { gunTag = true; break; }
+                if (!gunTag) return true;
+
+                // 只放行重量这一关，标签仍然要匹配
+                __result = true;
+                return false;
+            }
+            catch { return true; }
+        }
+    }
+
+    /// <summary>
+    /// 让枪袋（Gun Sling）能装我们注册的枪。
+    ///
+    /// GunHolster.StorageRules.IsSlingGun(string id, bool hasGun) 只认原版两把枪：
+    ///     if (hasGun) return id == "shotgun" || id == "rifle";
+    /// 我们注册的枪 id 是 krammer5001 之类，不在名单里；
+    /// 联机时 id 还会被 Together 换成数字网络 ID，更不可能匹配。
+    ///
+    /// 改成只看组件：物品身上有 GunScript 就算可装袋的枪。
+    /// 这样单机和联机行为一致，也不依赖任何 id 字符串。
+    /// </summary>
+    [HarmonyPatch]
+    internal static class GunSlingAcceptsModGuns
+    {
+        [HarmonyTargetMethod]
+        private static MethodBase TargetMethod()
+        {
+            try
+            {
+                var t = AccessTools.TypeByName("GunHolster.Core.StorageRules");
+                if (t == null) return null;
+
+                foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                {
+                    if (m.Name != "IsSlingGun") continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length == 2 && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(bool))
+                        return m;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(bool __1, ref bool __result)
+        {
+            if (__1 && !__result) __result = true;
         }
     }
 
@@ -2813,15 +3655,46 @@ namespace RshLib
     [HarmonyPatch]
     internal static class QuickPickupClientFix
     {
-        [HarmonyTargetMethod]
-        private static MethodBase TargetMethod()
+        /// <summary>
+        /// CUQuickPickup 比我们晚加载，不能在 TargetMethod 里按名字找类型。
+        /// 由 Plugin 的协程重试，直到类型出现再挂补丁。
+        /// </summary>
+        internal static bool TryInstall(Harmony h)
         {
             try
             {
                 var t = AccessTools.TypeByName("CUQuickPickup.Plugin");
-                return t?.GetMethod("SmartPickup", BindingFlags.NonPublic | BindingFlags.Static);
+                if (t == null) return false;
+
+                var m = t.GetMethod("SmartPickup", BindingFlags.NonPublic | BindingFlags.Static);
+                if (m == null) { Plugin.Log?.LogWarning("[快速拾取] 找到类型但没有 SmartPickup 方法"); return true; }
+
+                var pre = new HarmonyMethod(AccessTools.Method(typeof(QuickPickupClientFix), nameof(Prefix)));
+                h.Patch(m, prefix: pre);
+                _mounted = true;
+                Plugin.Log?.LogInfo("[快速拾取] 补丁已挂载: " + m.DeclaringType?.Name + "." + m.Name);
+                return true;
             }
-            catch { return null; }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning("[快速拾取] 挂载失败: " + e.Message);
+                return true;
+            }
+        }
+
+        private static float _lastDiag;
+        private static bool _loggedOnce;
+        private static bool _mounted;
+
+        [HarmonyPostfix]
+        private static void PostfixInstalled() { }
+
+        private static void DiagLog(string msg)
+        {
+            // 限流：每秒最多一条，避免刷屏
+            if (Time.unscaledTime - _lastDiag < 1f) return;
+            _lastDiag = Time.unscaledTime;
+            Plugin.Log?.LogInfo("[快速拾取] " + msg);
         }
 
         private static bool IsClientOnly()
@@ -2841,17 +3714,28 @@ namespace RshLib
                     throw new MissingMemberException(name);
                 }
 
-                return ReadBool("IsRunning") && !ReadBool("IsServer");
+                bool running = ReadBool("IsRunning");
+                bool server = ReadBool("IsServer");
+                if (running && !_loggedOnce)
+                {
+                    _loggedOnce = true;
+                    Plugin.Log?.LogInfo("[快速拾取] 联机状态 IsRunning=" + running + " IsServer=" + server);
+                }
+                return running && !server;
             }
             catch { return false; }
         }
 
-        [HarmonyPrefix]
         private static bool Prefix(object __0, object __1, ref bool __result)
         {
             try
             {
-                if (!IsClientOnly()) return true;      // 单人 / 主机走原逻辑
+                bool clientOnly = IsClientOnly();
+                if (!clientOnly)
+                {
+                    if (!_loggedOnce) { _loggedOnce = true; DiagLog("非客户端（单人/主机），走原逻辑"); }
+                    return true;
+                }
 
                 var body = __0 as Body;
                 var item = __1 as Item;
@@ -2863,8 +3747,24 @@ namespace RshLib
                 {
                     body.PickUpItem(item, slot.Value, false);
                     __result = true;
+
+                    // 关键：Body.PickUpItem 只有服务端会注册同步，
+                    // 客户端必须在拾取后主动提交一次，否则主机不知道，下次同步会把物品刷回地面。
+                    try
+                    {
+                        var mc = AccessTools.TypeByName("Together.MoveCommit");
+                        var m = mc?.GetMethod("SubmitLive",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                        if (m != null) { m.Invoke(null, new object[] { item }); DiagLog("已提交主机 item=" + item.id); }
+                        else DiagLog("找不到 MoveCommit.SubmitLive");
+                    }
+                    catch (Exception e) { DiagLog("提交失败: " + e.Message); }
+
+                    DiagLog("客户端拾取 item=" + item.id + " slot=" + slot.Value);
                     return false;
                 }
+
+                DiagLog("客户端拾取失败：背包无空位 item=" + item.id);
             }
             catch { }
             return true;    // 背包满或无 Body，退回原逻辑

@@ -1,0 +1,15 @@
+{
+  "_note": "异步任务队列示例格式；不代表两个 Agent 已接通或已执行。完成后回填 status/report/requires_review。",
+  "tasks": [
+    {
+      "task_id": "CU-0000",
+      "from": "ChatGPT",
+      "to": "WorkBuddy",
+      "priority": "P2",
+      "status": "pending",
+      "task": "示例：核对某插件的反射目标签名",
+      "requirements": ["只读调查", "不修改游戏逻辑", "给出源码确认依据"],
+      "output": "knowledge/"
+    }
+  ]
+}

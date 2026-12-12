@@ -5,6 +5,7 @@
 //   - AlwaysShowTypes 中列出的类型（敌对建筑/陷阱等）无视受伤状态始终显示
 //   - 首次扫描会把场景里实体的具体类型名与组件组合写入日志，便于精调
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
@@ -13,7 +14,7 @@ using UnityEngine;
 
 namespace HealthBarLite
 {
-    [BepInPlugin("com.local.healthbarlite", "Health Bar Lite", "1.4.2")]
+    [BepInPlugin("com.local.healthbarlite", "Health Bar Lite", "1.7.1")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ConfigEntry<bool> Enabled;
@@ -21,6 +22,7 @@ namespace HealthBarLite
         internal static ConfigEntry<bool> OnlyDamaged;
         internal static ConfigEntry<bool> ShowNumbers;
         internal static ConfigEntry<float> RefreshSec;
+        internal static ConfigEntry<bool> UseFullScanFallback;
         internal static ConfigEntry<KeyboardShortcut> ToggleKey;
         internal static ConfigEntry<string> Exclude;
         internal static ConfigEntry<float> Opacity;
@@ -46,13 +48,42 @@ namespace HealthBarLite
             TrackPlayer = Config.Bind("Debug", "TrackPlayerValues", true, "记录玩家数值变化（用于定位饥饿/口渴等字段，找完可关）");
             Opacity     = Config.Bind("Display", "Opacity", 0.5f, "血条不透明度（0.2~1.0，越小越不挡视野）");
             ShowNumbers = Config.Bind("Display", "ShowNumbers", true, "显示 当前/最大 数值");
-            RefreshSec  = Config.Bind("Performance", "RefreshSeconds", 0.1f, "扫描间隔（秒）");
-            ToggleKey   = Config.Bind("General", "ToggleKey", new KeyboardShortcut(KeyCode.H), "开关热键");
+            RefreshSec  = Config.Bind("Performance", "RefreshSeconds", 0.15f, "数值刷新间隔（秒）");
+            UseFullScanFallback = Config.Bind("Performance", "FullScanFallback", true,
+                "物理查询没有结果时，退回全场景扫描（兼容没有碰撞体的目标）");
+            ToggleKey   = Config.Bind("General", "ToggleKey", new KeyboardShortcut(),
+                "开关热键。默认不绑定（防止误触）；需要时填一个键，例如 H。留空 = 没有热键");
+
+            MigrateOldToggleKey();
 
             gameObject.AddComponent<Scanner>();
             RegisterInGameOptions();
             gameObject.AddComponent<Hud>();
-            Log.LogInfo("Health Bar Lite v1.4.2 已加载（H 键开关）");
+            Log.LogInfo("Health Bar Lite v1.7.1 已加载（热键: " +
+                (ToggleKey.Value.MainKey == KeyCode.None ? "未绑定" : ToggleKey.Value.ToString()) + "）");
+        }
+
+        /// <summary>
+        /// 旧版本默认把 ToggleKey 写成 H，已存在的配置文件不会跟着新默认值改变，
+        /// 所以这里主动迁移一次，避免玩家继续误触。只执行一次。
+        /// </summary>
+        private void MigrateOldToggleKey()
+        {
+            try
+            {
+                var done = Config.Bind("Internal", "ToggleKeyMigrated", false,
+                    "内部标记：是否已完成「解除默认 H 键」迁移，请勿手动修改");
+                if (done.Value) return;
+
+                done.Value = true;
+                if (ToggleKey.Value.MainKey == KeyCode.H &&
+                    (ToggleKey.Value.Modifiers == null || !ToggleKey.Value.Modifiers.Any()))
+                {
+                    ToggleKey.Value = new KeyboardShortcut();
+                    Log.LogInfo("[血条] 已解除默认 H 键开关（旧配置自动迁移）；需要时可在配置里重新指定");
+                }
+            }
+            catch { }
         }
 
         /// <summary>把设置注册进游戏内「游戏」页</summary>
@@ -108,11 +139,24 @@ namespace HealthBarLite
         {
             try
             {
-                if (ToggleKey.Value.IsDown())
+                if (ToggleKey.Value.MainKey == KeyCode.None) return;   // 未绑定热键
+                if (!ToggleKey.Value.IsDown()) return;
+
+                // 控制台输入时不抢按键
+                try
                 {
-                    Enabled.Value = !Enabled.Value;
-                    Log.LogInfo("血条显示: " + (Enabled.Value ? "开" : "关"));
+                    var t = Type.GetType("ConsoleScript, Assembly-CSharp");
+                    if (t != null)
+                    {
+                        var con = FindObjectOfType(t);
+                        var f = t.GetField("active");
+                        if (con != null && f != null && (bool)f.GetValue(con)) return;
+                    }
                 }
+                catch { }
+
+                Enabled.Value = !Enabled.Value;
+                Log.LogInfo("血条显示: " + (Enabled.Value ? "开" : "关"));
             }
             catch { }
         }
@@ -120,9 +164,15 @@ namespace HealthBarLite
 
     internal class Entry
     {
+        public Component comp;
         public Transform tr;
         public float cur;
         public float max;
+
+        // 数值文本缓存：只有整数部分变化时才重建字符串
+        public int shownCur = int.MinValue;
+        public int shownMax = int.MinValue;
+        public string label;
     }
 
     internal class Scanner : MonoBehaviour
@@ -137,6 +187,7 @@ namespace HealthBarLite
         private bool _dumped;
         private float _timer;
         private float _pruneTimer;
+        private float _fullScanTimer;
 
         private readonly Dictionary<int, float> _observedMax = new Dictionary<int, float>();
         private Transform _pRoot;
@@ -326,30 +377,48 @@ namespace HealthBarLite
 
             TrackPlayerValues();
 
+            if (!Plugin.Enabled.Value) { Items.Clear(); return; }
+
+            _fullScanTimer -= Plugin.RefreshSec.Value;
+            bool fullScan = _fullScanTimer <= 0f || Items.Count == 0;
+            if (fullScan) _fullScanTimer = Mathf.Max(1f, Plugin.RefreshSec.Value * 4f);
+
+            if (!fullScan)
+            {
+                // 轻量刷新：只更新已有目标的数值，不再遍历场景
+                for (int i = Items.Count - 1; i >= 0; i--)
+                {
+                    var e = Items[i];
+                    if (e.comp == null || e.tr == null) { Items.RemoveAt(i); continue; }
+
+                    float c = Read(_mCur, e.comp);
+                    if (!float.IsNaN(c) && c >= 0f) e.cur = c;
+                    if (_mMax != null)
+                    {
+                        float m = Read(_mMax, e.comp);
+                        if (!float.IsNaN(m) && m > 0f) e.max = m;
+                    }
+                    else if (e.cur > e.max) e.max = e.cur;
+                }
+                return;
+            }
+
             Items.Clear();
-            if (!Plugin.Enabled.Value) return;
 
             Camera cam = Camera.main;
             if (cam == null) return;
 
-            UnityEngine.Object[] found;
-            try { found = FindObjectsOfType(_type); }
-            catch (Exception e)
-            {
-                Plugin.Log.LogError("FindObjectsOfType 失败: " + e.Message);
-                _gaveUp = true;
-                return;
-            }
-            if (found == null || found.Length == 0) return;
+            // 只在摄像机周围半径内查询，避免遍历整个世界
+            int hits = ScanNearby(cam);
+            if (hits == 0) return;
 
-            if (!_dumped) { _dumped = true; DumpTypes(found); }
+            if (!_dumped && _nearby.Count > 0) { _dumped = true; DumpTypes(_nearby.ToArray()); }
 
             Vector3 cp = cam.transform.position;
             float r2 = Plugin.Range.Value * Plugin.Range.Value;
 
-            for (int i = 0; i < found.Length; i++)
+            foreach (var c in _nearby)
             {
-                var c = found[i] as Component;
                 if (c == null) continue;
 
                 Vector3 p = c.transform.position;
@@ -388,11 +457,83 @@ namespace HealthBarLite
 
                 if (!always && Plugin.OnlyDamaged.Value && !damaged) continue;
 
-                Items.Add(new Entry { tr = c.transform, cur = cur, max = max });
+                Items.Add(new Entry { comp = c, tr = c.transform, cur = cur, max = max });
             }
 
             _pruneTimer += Plugin.RefreshSec.Value;
             if (_pruneTimer > 60f) { _pruneTimer = 0f; if (_observedMax.Count > 800) _observedMax.Clear(); }
+        }
+
+        private readonly List<Component> _nearby = new List<Component>();
+        private Collider2D[] _cols;
+        private float _fallbackWarn;
+
+        /// <summary>
+        /// 半径查询：先用物理重叠（只遍历附近碰撞体），
+        /// 若连续几次都没有结果（可能没有碰撞体），退回全场景扫描。
+        /// </summary>
+        private int ScanNearby(Camera cam)
+        {
+            _nearby.Clear();
+            Vector3 cp = cam.transform.position;
+            // 查询半径比绘制半径大 25%+，避免屏幕边缘的目标漏掉
+            float range = Mathf.Max(4f, Plugin.Range.Value * 1.35f + 6f);
+
+            try
+            {
+                int need = 256;
+                if (_cols == null || _cols.Length != need) _cols = new Collider2D[need];
+
+                int n = Physics2D.OverlapCircleNonAlloc(new Vector2(cp.x, cp.y), range, _cols);
+                var seen = new HashSet<int>();
+
+                for (int i = 0; i < n; i++)
+                {
+                    var col = _cols[i];
+                    if (col == null) continue;
+
+                    Component c = col.GetComponent(_type);
+                    if (c == null) c = col.GetComponentInParent(_type);
+                    if (c == null) continue;
+                    if (!seen.Add(c.GetInstanceID())) continue;
+                    _nearby.Add(c);
+                }
+
+                if (_nearby.Count == 0 && Time.unscaledTime - _fallbackWarn > 30f)
+                {
+                    _fallbackWarn = Time.unscaledTime;
+                    Plugin.Log.LogInfo("附近没有带碰撞体的目标，退回全场景扫描（每 2 秒一次）");
+                }
+
+                if (_nearby.Count == 0 && !Plugin.UseFullScanFallback.Value)
+                    return 0;
+
+                if (_nearby.Count == 0)
+                {
+                    var all = FindObjectsOfType(_type);
+                    if (all != null)
+                        foreach (var o in all)
+                            if (o is Component cc) _nearby.Add(cc);
+                }
+            }
+            catch (Exception e)
+            {
+                if (Time.unscaledTime - _fallbackWarn > 30f)
+                {
+                    _fallbackWarn = Time.unscaledTime;
+                    Plugin.Log.LogWarning("物理查询失败，改成全场景扫描: " + e.Message);
+                }
+                try
+                {
+                    var all = FindObjectsOfType(_type);
+                    if (all != null)
+                        foreach (var o in all)
+                            if (o is Component cc) _nearby.Add(cc);
+                }
+                catch { }
+            }
+
+            return _nearby.Count;
         }
 
         /// <summary>每 2 秒给玩家层级做数值快照，把变化打印出来（用于定位 hunger/thirst/brainHealth 等字段）</summary>
@@ -820,9 +961,14 @@ namespace HealthBarLite
 
                     if (Plugin.ShowNumbers.Value)
                     {
+                        int ic = Mathf.CeilToInt(e.cur), im = Mathf.CeilToInt(e.max);
+                        if (ic != e.shownCur || im != e.shownMax || e.label == null)
+                        {
+                            e.shownCur = ic; e.shownMax = im;
+                            e.label = ic + "/" + im;
+                        }
                         GUI.color = new Color(1f, 1f, 1f, op);
-                        GUI.Label(new Rect(x - 70f, y - h * 0.5f - 24f, 140f, 22f),
-                                  Mathf.CeilToInt(e.cur) + "/" + Mathf.CeilToInt(e.max), _style);
+                        GUI.Label(new Rect(x - 70f, y - h * 0.5f - 24f, 140f, 22f), e.label, _style);
                     }
                 }
 

@@ -15,7 +15,7 @@ using UnityEngine;
 
 namespace MiniMapLite
 {
-    [BepInPlugin("com.local.minimaplite", "MiniMap Lite", "1.14.0")]
+    [BepInPlugin("com.local.minimaplite", "MiniMap Lite", "1.17.2")]
     public class Plugin : BaseUnityPlugin
     {
         internal static ConfigEntry<bool> Enabled;
@@ -198,33 +198,9 @@ namespace MiniMapLite
 
         private static float _lastToggle;
 
+        // 小地图常显：M 键负责「小地图→大地图→关闭」循环，额外的 N 键切换多余，已移除。
         private void Update()
         {
-            try
-            {
-                if (!ToggleKey.Value.IsDown()) return;
-
-                // 防抖：0.3 秒内只认一次，避免长按/连发把开关刷成关闭
-                if (Time.unscaledTime - _lastToggle < 0.3f) return;
-                _lastToggle = Time.unscaledTime;
-
-                // 控制台输入时不抢按键
-                try
-                {
-                    var t = Type.GetType("ConsoleScript, Assembly-CSharp");
-                    if (t != null)
-                    {
-                        var con = FindObjectOfType(t);
-                        var f = t.GetField("active");
-                        if (con != null && f != null && (bool)f.GetValue(con)) return;
-                    }
-                }
-                catch { }
-
-                Enabled.Value = !Enabled.Value;
-                Log.LogInfo("小地图: " + (Enabled.Value ? "开" : "关") + "（" + ToggleKey.Value + "）");
-            }
-            catch { }
         }
     }
 
@@ -532,6 +508,99 @@ namespace MiniMapLite
             new Color32(142, 122, 92, 255),    // 41 mush
             new Color32(200, 200, 216, 255),   // 42 indestructiblealloy
         };
+
+        // 液体色板：FluidManager.fluid 存的是类型（1~7），不是水位。
+        // 游戏自带 liquidColors 在预制体上未赋值，取出来是纯白，所以用自己的。
+        private static readonly Color32[] LiquidPalette =
+        {
+            new Color32(0, 0, 0, 0),          // 0 空
+            new Color32(58, 132, 226, 255),   // 1 水
+            new Color32(120, 60, 30, 255),    // 2
+            new Color32(150, 200, 60, 255),   // 3
+            new Color32(200, 120, 40, 255),   // 4
+            new Color32(90, 160, 220, 255),   // 5
+            new Color32(180, 60, 80, 255),    // 6
+            new Color32(120, 90, 200, 255),   // 7
+        };
+
+        private byte[,] _fluid;
+        private bool _fluidProbed;
+
+        /// <summary>
+        /// 供其他模组复用世界数据（反射访问），避免重复反射读取 2MB 的 worldBlocks。
+        /// 返回的是同一个引用，调用方不要修改内容。
+        /// </summary>
+        internal static ushort[,] SharedBlocks
+        {
+            get
+            {
+                try
+                {
+                    var all = FindObjectsOfType<MapRenderer>();
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        var r = all[i];
+                        if (r == null) continue;
+                        if (r._blocksArray == null) { try { r.EnsureBlocks(); } catch { } }
+                        if (r._blocksArray is ushort[,] arr) return arr;
+                    }
+                }
+                catch { }
+                return null;
+            }
+        }
+
+        /// <summary>同上，流体数组</summary>
+        internal static byte[,] SharedFluid
+        {
+            get
+            {
+                try
+                {
+                    var all = FindObjectsOfType<MapRenderer>();
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        if (all[i] != null) return all[i].FluidArray();
+                    }
+                }
+                catch { }
+                return null;
+            }
+        }
+
+        private byte[,] FluidArray()
+        {
+            if (_fluidProbed) return _fluid;
+            _fluidProbed = true;
+            try
+            {
+                var t = AccessTools.TypeByName("FluidManager");
+                if (t == null) return null;
+                var mainF = t.GetField("main", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                var main = mainF?.GetValue(null);
+                if (main == null) return null;
+                var fF = t.GetField("fluid", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _fluid = fF?.GetValue(main) as byte[,];
+            }
+            catch { }
+            return _fluid;
+        }
+
+        private Color32 ColorAt(int x, int y, ushort block)
+        {
+            var fluid = FluidArray();
+            if (fluid != null && x >= 0 && y >= 0 &&
+                x < fluid.GetLength(0) && y < fluid.GetLength(1))
+            {
+                int t = fluid[x, y];
+                if (t > 0)
+                {
+                    if (t < LiquidPalette.Length) return LiquidPalette[t];
+                    return LiquidPalette[1];
+                }
+            }
+            return ColorOf(block);
+        }
 
         private Color32 ColorOf(ushort b)
         {
@@ -896,21 +965,27 @@ namespace MiniMapLite
                 var fileDir = System.IO.Path.GetDirectoryName(_mapFile);
                 if (!string.IsNullOrEmpty(fileDir)) System.IO.Directory.CreateDirectory(fileDir);
 
-                using (var fs = System.IO.File.Create(_mapFile))
-                using (var bw = new System.IO.BinaryWriter(fs))
+                // 先在内存里拼好整块，再一次性写盘：
+                // 原来每条坐标两次 bw.Write，几十万条就是上百万次调用，实测 45ms/次。
+                if (_worldFingerprint == 0) _worldFingerprint = ComputeFingerprint();
+                int count = _explored.Count;
+                var buf = new byte[12 + count * 8];
+                int off = 0;
+                // 版本号是 int（4 字节），和读取端的 ReadInt32 对应
+                Buffer.BlockCopy(BitConverter.GetBytes(1), 0, buf, off, 4); off += 4;
+                Buffer.BlockCopy(BitConverter.GetBytes(_worldFingerprint), 0, buf, off, 4); off += 4;
+                Buffer.BlockCopy(BitConverter.GetBytes(count), 0, buf, off, 4); off += 4;
+                foreach (var k in _explored)
                 {
-                    bw.Write(1);
-                    if (_worldFingerprint == 0) _worldFingerprint = ComputeFingerprint();
-                    bw.Write(_worldFingerprint);
-                    bw.Write(_explored.Count);
-                    foreach (var k in _explored)
-                    {
-                        bw.Write((int)(k >> 32));
-                        bw.Write((int)(k & 0xFFFFFFFF));
-                    }
+                    Buffer.BlockCopy(BitConverter.GetBytes(k), 0, buf, off, 8);
+                    off += 8;
                 }
+                System.IO.File.WriteAllBytes(_mapFile, buf);
+
                 _mapDirty = false;
-                _nextFlush = Time.unscaledTime + 10f;
+                // 10 秒太频繁：每次都要重写整张表，玩家能明显感到顿一下。
+                // 退出/切出时还有 SaveMap 兜底，这里放宽到 60 秒。
+                _nextFlush = Time.unscaledTime + 60f;
             }
             catch (Exception e) { Plugin.Log.LogWarning("[小地图] 保存失败: " + e.Message); }
         }
@@ -1123,7 +1198,7 @@ namespace MiniMapLite
                     {
                         var c = (fog && !_explored.Contains(Key(x, y)))
                             ? Unknown
-                            : ColorOf(GetBlockFast(x, y));
+                            : ColorAt(x, y, GetBlockFast(x, y));
 
                         int idx = outRow + (x + 1);
                         _worldPix[idx] = c;
@@ -1160,7 +1235,7 @@ namespace MiniMapLite
                     int y = (int)(k & 0xFFFFFFFF);
                     if (x < 0 || y < 0 || x >= w || y >= h) continue;
 
-                    _worldPix[(y + 1) * stride + (x + 1)] = ColorOf(GetBlockFast(x, y));
+                    _worldPix[(y + 1) * stride + (x + 1)] = ColorAt(x, y, GetBlockFast(x, y));
                 }
 
                 if (_paintQueue.Count == 0)
@@ -1292,7 +1367,7 @@ namespace MiniMapLite
             {
                 int w = _blocksArray is ushort[,] arr ? arr.GetLength(0) : 0;
                 int h = _blocksArray is ushort[,] arr2 ? arr2.GetLength(1) : 0;
-                if (w <= 0 || h <= 0) return ColorOf(GetBlockFast(wx, wy));
+                if (w <= 0 || h <= 0) return ColorAt(wx, wy, GetBlockFast(wx, wy));
 
                 if (_worldColor == null || _cacheW != w || _cacheH != h)
                 {
@@ -1300,7 +1375,7 @@ namespace MiniMapLite
                     _worldColorValid = new bool[w * h];
                     _cacheW = w; _cacheH = h;
                 }
-                if (wx < 0 || wy < 0 || wx >= w || wy >= h) return ColorOf(GetBlockFast(wx, wy));
+                if (wx < 0 || wy < 0 || wx >= w || wy >= h) return ColorAt(wx, wy, GetBlockFast(wx, wy));
 
                 bool inView = Mathf.Abs(wx - center.x) <= viewR && Mathf.Abs(wy - center.y) <= viewR;
                 int idx = wy * w + wx;
@@ -1312,7 +1387,7 @@ namespace MiniMapLite
                 }
                 else
                 {
-                    c = ColorOf(GetBlockFast(wx, wy));
+                    c = ColorAt(wx, wy, GetBlockFast(wx, wy));
                     _worldColor[idx] = c;
                     _worldColorValid[idx] = true;
                 }
@@ -1321,7 +1396,7 @@ namespace MiniMapLite
                 if (!inView && dim) c = new Color32(c.r, c.g, c.b, (byte)(c.a * 0.55f));
                 return c;
             }
-            catch { return ColorOf(GetBlockFast(wx, wy)); }
+            catch { return ColorAt(wx, wy, GetBlockFast(wx, wy)); }
         }
 
         /// <summary>

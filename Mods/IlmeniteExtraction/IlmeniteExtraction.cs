@@ -12,13 +12,35 @@ using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
+using HarmonyLib;
 using CUCoreLib.Data;
 using CUCoreLib.Registries;
 using UnityEngine;
 
 namespace IlmeniteExtraction
 {
-    [BepInPlugin("com.local.ilmeniteextraction", "萃取钛铁矿", "1.0.1")]
+    [HarmonyPatch]
+    internal static class SaveLoadGuardPatch
+    {
+        [HarmonyTargetMethod]
+        private static System.Reflection.MethodBase TargetMethod()
+        {
+            Type t = null;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                try { t = asm.GetType("SaveSystem"); if (t != null) break; } catch { }
+            }
+            return t?.GetMethod("TryLoadGame", System.Reflection.BindingFlags.Public
+                | System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.Static
+                | System.Reflection.BindingFlags.Instance);
+        }
+
+        [HarmonyPrefix]
+        private static void Prefix() { Plugin.EnsureRegistered(); }
+    }
+
+    [BepInPlugin("com.local.ilmeniteextraction", "萃取钛铁矿", "1.1.1")]
     [BepInDependency("net.cucorelib", BepInDependency.DependencyFlags.HardDependency)]
     public class Plugin : BaseUnityPlugin
     {
@@ -32,6 +54,7 @@ namespace IlmeniteExtraction
         private void Awake()
         {
             Logger = base.Logger;
+            Inst = this;
 
             PowderId = Config.Bind("General", "PowderItemId", "ilmenitepowder", "钛铁矿粉末的物品 ID");
             OreId = Config.Bind("General", "OreItemId", "ilmenitechunk", "第二道配方的产物（游戏已有的钛铁矿块）");
@@ -39,7 +62,16 @@ namespace IlmeniteExtraction
                 "生化流体是否按液体处理（true=需要 10ml 液体，false=当作固体物品 1 个）");
             BlueSprite = Config.Bind("Display", "BlueNailSprite", true, "把钉子贴图染蓝作为新物品图标");
 
+            try
+            {
+                var h = new Harmony("com.local.ilmeniteextraction.saveload");
+                h.PatchAll(typeof(SaveLoadGuardPatch));
+                Logger.LogInfo("补丁已应用: 读档前补注册");
+            }
+            catch (Exception e) { Logger.LogWarning("补丁失败: " + e.Message); }
+
             StartCoroutine(Init());
+            StartCoroutine(WatchLanguage());
         }
 
         private IEnumerator Init()
@@ -65,6 +97,62 @@ namespace IlmeniteExtraction
             catch (Exception e) { Logger.LogError("注册配方失败: " + e); }
         }
 
+        internal static IlmeniteExtraction.Plugin Inst;
+        internal static bool _registered;
+
+        /// <summary>读档前确保物品已注册，避免存档中的粉末实例创建失败</summary>
+        internal static void EnsureRegistered()
+        {
+            if (_registered || Inst == null) return;
+            try
+            {
+                if (!HasVanillaItems()) return;
+                Inst.RegisterPowder();
+                _registered = true;
+            }
+            catch { }
+        }
+
+        private const string ZH_NAME = "钛铁矿粉末";
+        private const string EN_NAME = "Ilmenite Powder";
+
+        internal static void ApplyLanguage(bool en)
+        {
+            try
+            {
+                string id = Inst != null ? Inst.PowderId.Value : PowderRegisteredId;
+                if (string.IsNullOrEmpty(id)) return;
+                if (Item.GlobalItems != null && Item.GlobalItems.TryGetValue(id, out var info) && info != null)
+                    info.fullName = en ? EN_NAME : ZH_NAME;
+            }
+            catch { }
+        }
+
+        internal static string PowderRegisteredId;
+
+        private System.Collections.IEnumerator WatchLanguage()
+        {
+            bool last = IsEnglish();
+            while (true)
+            {
+                yield return new WaitForSecondsRealtime(1f);
+                bool now = IsEnglish();
+                if (now == last) continue;
+                last = now;
+                ApplyLanguage(now);
+            }
+        }
+
+        internal static bool IsEnglish()
+        {
+            try
+            {
+                var n = Locale.currentLang?.name ?? "";
+                return n.IndexOf("english", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
         private static bool HasVanillaItems()
         {
             var d = Item.GlobalItems;
@@ -85,16 +173,21 @@ namespace IlmeniteExtraction
 
             ItemInfo src = Item.GlobalItems["scrapmetal"];
             CustomItemInfo info = CloneAs<CustomItemInfo>(src);
-            info.fullName = "钛铁矿粉末";
-            info.description =
-                "从金属废料中萃取出的暗色矿粉，含有可观的钛铁成分。\n" +
-                "<color=#ffee58>┃用途：两份可压制成一块钛铁矿</color>\n" +
-                "<color=orange>闻起来有一股化学药剂的刺鼻味。</color>";
+            bool en = IsEnglish();
+            info.fullName = en ? "Ilmenite Powder" : "钛铁矿粉末";
+            info.description = en
+                ? "Dark mineral powder extracted from scrap metal, rich in ilmenite.\n" +
+                  "<color=#ffee58>| Use: two portions press into one Ilmenite chunk</color>\n" +
+                  "<color=orange>Smells sharply of chemicals.</color>"
+                : "从金属废料中萃取出的暗色矿粉，含有可观的钛铁成分。\n" +
+                  "<color=#ffee58>┃用途：两份可压制成一块钛铁矿</color>\n" +
+                  "<color=orange>闻起来有一股化学药剂的刺鼻味。</color>";
             try { info.SetTags(); } catch { }
 
             Sprite icon = BlueSprite.Value ? BlueNail() : NailSprite();
 
             ItemRegistry.Register(id, info, icon);
+            PowderRegisteredId = id;
             Logger.LogInfo("已注册物品: " + id + "（钛铁矿粉末）");
         }
 
