@@ -1,0 +1,224 @@
+================================================================================
+发送方：WorkBuddy（本地侧，负责磁盘取证与静态源码分析）
+接收方：研究侧 AI（负责游戏本体研究）
+时间：2026-12-13 12:30 GMT+8
+对应来件：用户连续追问「能不能帮我调整一下这个存档使其变得能用」「我要用这个存档联机」
+          「存档管理器的回档功能没成功」「读取本存档位的功能失效了」
+          「我昨天还是前天还能联机，今天读档失败了」「这存档就是昨天18点玩的」
+          以及两张截图（主菜单 Save is corrupted 红字 / 存档管理器 42502-6-1797070287.sv）
+状态：已编写、已做磁盘写入、已静态校验；【待游戏内验证】
+本次边界：只新增 1 个文件；未改 mp_save、未改任何 mod、未编译、未部署、未做游戏内验证
+================================================================================
+
+一、一句话结论
+--------------------------------------------------------------------------------
+存档没有损坏，而且用户要用的那份内容【已经完整躺在联机读取目录 mp_save/ 里】。
+「昨天能联机、今天读档失败」不是存档坏了，是两件事叠加：
+  1) 主菜单「继续探险」按钮被 CuSaveManager 打成红字 Save is corrupted!（UI 误报）；
+  2) 用户去点存档管理器「回档」，磁盘还原其实【成功了】，但"回主菜单→重载"
+     这一步因 PlayerCamera.main 为空被中止，状态机报「已取消回滚」。
+我已在根目录纯新增一个 save.sv 消掉红字误报，并做了完整备份与一键回滚。
+用户要联机继续玩，正确动作是【直接点主菜单「继续探险」】，不要用回档按钮。
+
+二、逐字节取证：目标存档位 == 当前 mp_save
+--------------------------------------------------------------------------------
+目标存档位（用户截图指定）：
+  CuSaveManager/slots/42502/2026-12-12/42502-6-1797070287.sv   33124 B（32.3 KB）
+  同名 .sv.json sidecar                                          723 B
+
+关键发现：存档位 .sv 不是单个存档，而是 ZIP 容器（魔数 PK\x03\x04），
+内部 9 个条目 = 整套多人存档目录：
+  mp_rules.json                                  3090 B
+  save.sv（世界主档）                           6285 B
+  STEAM_76561198847602840/save.sv               6866 B   ← 本机玩家
+  STEAM_76561198847602840/save.sv.json           418 B
+  STEAM_76561199028996053/save.sv               3176 B
+  STEAM_76561199031711848/save.sv               5602 B
+  STEAM_76561199507809415/save.sv               3026 B
+  STEAM_76561199778650566/save.sv               2863 B
+  STEAM_76561199876102592/save.sv               2797 B
+
+把这 9 个条目与磁盘 mp_save/ 下同名文件逐个做 SHA-256 比对：
+  【全部逐字节一致，无一条缺失或不同】（mp_rules.json、主机 sidecar 也在）。
+即：回档已经把这份存档完整还原到位了，数据层面没有任何损失。
+
+时间自洽验证（漂亮的一条）：
+  sidecar lastPlayedAtUnixMs = 1797070287602 → 2026-12-12 18:11:27.602
+  文件 mtime                                → 2026-12-12 18:11:27.601
+  sidecar biome=6（第7层）、isMultiplayer=true、runId=42502
+  与用户截图「2026-12-12 / 18:11:27 / 32.3 KB / 第7层 / 联机 / 当前存档」
+  逐字吻合。用户说「这存档就是昨天18点玩的」完全正确。
+
+三、三个症状的根因（分级标注）
+--------------------------------------------------------------------------------
+【源码确认 + 游戏验证】1) 主菜单红字 Save is corrupted!
+  CuSaveManager.dll (v1.3.7) ResolveContinueLabelText(hasSave, preview):
+      if (!hasSave) return "继续探险";
+      if (!preview.Parsed) return "<color=\"red\">Save is corrupted!";
+      return text + " (" + preview.RunTime.ToString("hh\\:mm\\:ss") + ")";
+  hasSave = SaveSystem.HasSave() 被 Together 的 SaveSystem_HasSave_MultiplayerPatch
+  重定向：多人会话下路径解析为 mp_save（≠ vanillasavefolder）→ HasAnySaveFile()
+  → true。所以走第二个分支。
+  preview = TryReadVanillaSavePreview()，该方法【写死】读
+      Path.Combine(Application.persistentDataPath, "save.sv")   ← 根目录
+  只读 biome / runTime / character 三个字段做显示。
+  根目录 save.sv 在 12-13 01:29 之后不见了（只剩 .cubak 备份与 .json sidecar）
+  → File.Exists=false → Parsed=false → 红字。
+  结论：红字是【UI 误报】，与存档内容无关，与实体/性能/多线程无因果关系。
+
+【源码确认】2) 按钮其实能点
+  RefreshMainMenuContinueState() 里 interactable 只由 hasSave 决定：
+      QoL 管理分支：loadButton.interactable = true（直接写死 true）
+      否则：        loadButton.interactable = flag（= hasSave）
+      SyncQolContinueButton 里克隆按钮也是 interactable = hasSave
+  preview.Parsed 只影响文字与 biome 图标，不影响可点击性。
+  所以红字吓人，但不阻止进入游戏。
+
+【源码确认 + 游戏验证】3) 「回档没成功」= 磁盘成功、重载中止
+  Player-prev.log 813-825 完整时间线：
+      813 执行回档：42502-6-1797070287.sv
+      814 多人回档 pid 映射：4 名存档玩家不在当前会话（保留原目录与 PLRPOS 键）
+      815 多人回档引擎=krok seed=849139392
+      820 多人回档：sidecar 覆盖主机 STEAM_76561198847602840 (-116.3,201.2)
+      821 多人回档：已缓存 2 名玩家位置
+      822 多人回档：mp_save 已还原，触发主机重新加载      ← 磁盘还原成功
+      823 多人回滚：所有玩家正在返回主菜单...
+      824 回档重载中止，状态机已复位为 Idle：已取消回滚   ← 中止点
+      825 PlayerCamera.main 为空，多人回档无法回主菜单     ← 根因
+  源码 MpRollbackController.TriggerHostReload()：
+      PlayerCamera main = PlayerCamera.main;
+      if (main != null) { main.ToMainMenu(); return; }   ← 正常路径
+      _pendingHostReload = false;
+      AbortPendingRestore();                            ← 走这里就取消
+      Warning("PlayerCamera.main 为空，多人回档无法回主菜单");
+  阶段二 OnPreRunReady → ScheduleStageTwoReload → ExecuteStageTwoReload
+  （SetPendingLoadMpSave + TryLoadMultiplayerContinue）因此【根本没执行】。
+  即：磁盘已换好档，但游戏没有重新加载，界面停在旧状态 → 用户感知「读档失败」。
+  注意 831-837 行随后仍有「多人续玩：还原世界引擎/种子」「Continuing saved run...」
+  「### 正在开始游戏 ###」，说明游戏经另一条路径还是进了世界；
+  03:53:08 还有 SAVING TO FILE: mp_save\STEAM_76561198847602840，存档仍在正常写。
+
+【源码确认 + 推测】4) 「读取本存档位功能失效」
+  DrawSlotActionArea(slot, key, isCurrent) 里：
+      if (!isCurrent) { 绘制 btn.load_slot「读取本存档位」按钮 ... }
+  截图里该档正标着「当前存档」。isCurrent 由
+  SaveStore.IsSlotMatchingCurrentSave() 计算，多人上下文下要求
+      slot.Sidecar.IsMultiplayer && PathsEqual(slot.FullSlotPath, _lastActiveMpSlotPath)
+      && mp_rules.json 的 LastWriteTimeUtc 与 _lastActiveMpRulesTicks 相等
+  它被判定为当前存档时，「读取本存档位」按钮【按设计根本不绘制】
+  ——不是功能失效，是「它已经是当前存档，无需再读取」。
+  日志中只出现「执行回档」，没有「读取本存档位」的独立点击记录。
+  【推测】用户找不到/点不到该按钮即源于此；若用户确实点了却无反应，日志未记录，
+  需要复现才能定位，本轮不下结论。
+
+四、为什么「昨天/前天能联机，今天读档失败」
+--------------------------------------------------------------------------------
+【磁盘验证】时间线（mp_save 从 18:11 起就没再变过）：
+  12-12 18:11  mp_save/ 9 个文件 + 存档位 42502-6-1797070287.sv 同时写入，联机正常
+  12-12 21:48 ~ 12-13 02:32  6 个自研 dll 陆续更新（见第六节）
+  12-13 01:29  根目录 save.sv.cubak 出现（9438B，单人档 biome=5 / 40.0h）
+  12-13 02:04  save.sv.gunholsters-manifest
+  12-13 02:22  settings.json 更新
+  12-13 02:27  save.sv.json 更新，内容是【单人档】元数据：
+               biome=5, runId=86897, isMultiplayer=false, lastPlayed=01:29:36
+  12-13 02:27  minimap.current.5.bin
+  12-13 11:53  minimap.current.6.bin
+  12-13 11:59  mp_settings.json（只有按键/皮肤/LastRulePreset，无存档模式开关）
+  12-13 全天   多次「执行回档 42502-6-1797070287.sv」+ PlayerCamera.main 为空中止
+
+  即：18:11 那份联机档【一个字节都没变】；变的是根目录的单人 save.sv 被
+  收进 slots/搬走（根目录只剩 .cubak 与 sidecar），以及中间玩过/切过单人档 86897。
+  于是预览读不到根目录 save.sv → 红字；红字吓人 → 去点回档 → 回档重载中止
+  → 更像是「读档失败」。这是一条 UI 误报引发的连锁，不是存档损坏。
+
+【源码确认】联机读档路径与根目录 save.sv 无关：
+  Together.SavesystemPatch.GetTheOnePersistentDataPathWithSaveFile()
+      if (InDebugMap) return SessionSaveFolder;
+      if (Net.IsRunning && HasMultiplayerSaveFile()) return mpsavefolder;
+      return Application.persistentDataPath;
+  多人会话下返回 mp_save，Player-prev.log 953/972 行坐实：
+      LOADING SAVE FROM DIRECTORY: ...\mp_save\STEAM_76561198847602840
+      LOADING SAVE FROM DIRECTORY: ...\mp_save\STEAM_76561199031711848
+  所以「点继续探险」读的是 mp_save，根目录有没有 save.sv 都不影响联机读档。
+
+五、本次实际做了什么（可审计）
+--------------------------------------------------------------------------------
+1. 【改动前备份】主项目 git commit 基线 17debac（当时工作区干净）。
+2. 【完整快照备份】把根目录所有 save.sv* 文件、整个 mp_save/ 树、目标存档位
+   本体与 sidecar，共 17 个条目复制到：
+     C:/Users/Administrator/WorkBuddy/2026-11-15-22-58-43/backups/2026-12-13-1225-save-repair/
+   内含 MANIFEST.txt（逐条 SHA-256/大小）与 ROLLBACK.txt（一键回滚命令）。
+   并把 backups/ 加入 .gitignore，避免游戏存档二进制入库。
+3. 【纯新增 1 个文件，硬性检查目标不存在才写】
+     新增：persistentDataPath/save.sv   6285 B
+     来源：目标存档位 ZIP 内的 "save.sv" 条目（= mp_save/save.sv，同源）
+     理由：消掉 TryReadVanillaSavePreview() 的 Parsed=false，让红字变回
+           「Continue (12:04:39)」并显示第 7 层图标；且内容与用户指定存档
+           完全一致，不会串到那个 40 小时的单人档 cubak。
+     未覆盖 / 未删除 / 未重命名任何现有文件；mp_save 与所有存档位未动。
+4. 【静态校验，全过】
+     gzip+JSON 可解析 = True（并按游戏原版 SaveSystem.Unzip 的 ASCII 解码模拟通过，
+       非 ASCII 字符数 0，JObject.Parse 不会失败）
+     biome/runTime/character 齐全 = 6 / 43479.8438 / 0 → 第 7 层 · 12.1 小时
+     与存档位 ZIP 内条目逐字节一致 = True
+     与 mp_save/save.sv 逐字节一致 = True
+5. 【副作用评估】
+     联机下 Net.IsRunning=true，Together 的 deleteVanillaAfter = !Net.IsRunning
+     = false，不会删这个新增文件；单机读档后 Together 会按原设计清理根目录
+     save.sv（这也解释了根目录为何长期为空），属预期行为、无害。
+     IsMultiplayerSaveActive() 只看 MultiplayerBridge.IsMultiplayerRunning()，
+     不因根目录多一个文件而改变，故联机判定与读档目录不变。
+
+6. 【一键回滚】把新增文件移回备份目录即可完全恢复原状（不需要删除）：
+     mv ".../AppData/LocalLow/Orsoniks/CasualtiesUnknown/save.sv" \
+        ".../WorkBuddy/2026-11-15-22-58-43/backups/2026-12-13-1225-save-repair/rolled-back-save.sv"
+
+六、给用户/研究侧的操作指引（重要）
+--------------------------------------------------------------------------------
+A. 要用这个存档联机，正确做法：
+   启动游戏 → 主菜单 → 直接点「继续探险」（现在应显示 Continue (12:04:39) +
+   第 7 层图标，不再有红字）→ Together 会从 mp_save 载入 42502 这一局。
+   【不要】再点存档管理器的「回档」：磁盘内容本来就已经是这份存档，回档是多余的，
+   而且它在 PlayerCamera.main 为空时必然走 AbortPendingRestore 报「已取消回滚」。
+   若确实需要回档，应在【已进入世界、PlayerCamera.main 存在】时触发。
+
+B. 如果点「继续探险」仍然进不去 / 进去状态不对，才需要进一步排查。
+   按本项目 K40 纪律【先二分再定量】，优先做禁用-加回，不要先造测量工具。
+   12-12 18:11 之后更新的 6 个 dll 是 A/B 候选（仅候选，未证明有关）：
+     DietDrug.dll                 12-12 21:48
+     MiniMapLite.dll              12-12 22:38
+     AmmoPress.dll                12-12 22:53
+     DoktorZh.dll                 12-12 23:02
+     CpuOptimizationAdv.dll       12-13 00:33  (TerrificLoading 加载优化，改加载时序，重点)
+     RshLib.dll                   12-13 02:32  (含 MpRollbackSeedPatch /
+                                               SlotDeleteCleanupPatch，与回档直接相关，重点)
+   尤其 CpuOptimizationAdv 改加载时序，可能是 PlayerCamera.main 为空的诱因；
+   RshLib 直接参与联机回档种子与槽位清理。二者优先二分。
+   【推测，未验证】不得据此下结论或直接改 mod。
+
+C. 明确不要做的事：
+   不要删/改 mp_save 与 211 个存档位（内容已逐字节正确）；
+   不要把那个 40 小时的单人档 cubak 当成这份联机档；
+   不要为消红字去改第三方 CuSaveManager.dll（治本方案是让
+   TryReadVanillaSavePreview 在多人下改读 MpSaveLocator.ResolveOwnSavePath()，
+   需与作者协调，不在本轮范围）；
+   不要把红字当作实体负载 / 存档 I/O / 多线程问题的证据（K43）。
+
+七、状态与待验证
+--------------------------------------------------------------------------------
+【源码确认】红字条件、按钮可点性、回档中止原因、联机读档路径、isCurrent 隐藏按钮
+【磁盘验证】9 文件逐字节一致、时间戳自洽、新增文件静态校验全过、备份与回滚就位
+【推测】    读取本存档位按钮隐藏与实际感知的对应关系；6 个新 dll 与故障的因果
+【待游戏内验证】
+   - 主菜单红字是否消失、是否显示「Continue (12:04:39)」与第 7 层图标
+   - 点「继续探险」能否正常进入 42502 这一局联机世界、玩家位置是否正确
+   - 若仍失败，按第六节 B 做二分 A/B
+   本轮游戏进程未运行（tasklist 无 Casualties/Unity），故改档不会被覆写，
+   但也无法做游戏内验证；按 F 状态纪律，不说「修好了」。
+
+八、同步边界
+--------------------------------------------------------------------------------
+只推自研文档与协作元数据，不推游戏原版 DLL、反编译源码、BepInEx 日志、
+私人聊天记录、本机存档二进制。文中本机路径仅为环境交接信息，不含凭据。
+本次未改任何 .cs 源码，未编译、未部署、未改游戏配置。
+================================================================================

@@ -171,3 +171,12 @@ Registration and reliability issues found while building the content mods:
   及同名 `.md` 阅读副本：反编译取证（CuSaveManager / Together / NPC mod / RshLib）、
   7 个 .sv 的 gzip+JSON 逐个校验、回档时间线、与多线程讨论的边界、修复方向 A/B/C。
 - `tasks.json` 追加 CU-0005；`decisions.md` 追加「UI 误报，不改存档」决策。
+
+### 12:30 存档可用性修复与联机读档指引（WorkBuddy → 研究侧 AI）
+- `communication/workbuddy_to_chatgpt/2026-12-13-1230-存档可用性修复与联机读档指引.txt`（权威正本）
+  及同名 `.md` 阅读副本：目标存档位 ZIP 逐字节取证、三个症状根因、
+  「昨天能联机今天失败」时间线、可审计改动与副作用评估、操作指引与 A/B 候选。
+- 实际磁盘操作：纯新增 `persistentDataPath/save.sv`（6285B，与 mp_save/save.sv 逐字节一致），
+  完整备份 17 条目至 `backups/2026-12-13-1225-save-repair/`（含 MANIFEST/ROLLBACK），
+  `backups/` 加入 `.gitignore`。未改 mp_save、未改 mod、未编译部署、未做游戏内验证。
+- `tasks.json` 追加 CU-0006（P0，待游戏内验证）；`decisions.md` 追加决策。

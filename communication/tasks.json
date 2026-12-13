@@ -65,6 +65,16 @@
       "context": "CuSaveManager 按钮标签：hasSave(Together 重定向到 mp_save)=true 而 TryReadVanillaSavePreview 写死单人根目录 save.sv -> Parsed=false。存档全部 gzip+JSON 完好。排除 NPC mod 与最近 48h 新加 mod；触发场景为多人回档后回菜单。与实体/多线程性能讨论无因果关系。",
       "deliverable": "2026-12-13-1205-存档已损坏红字根因与模组归因.txt",
       "next_step": "若需消除：方向 A 单人重新存档/复制存档到根目录（先备份、只做 A/B）；方向 B 改 CuSaveManager 在多人下用 MpSaveLocator.ResolveOwnSavePath()。需作者协调，不在本轮范围。"
+    },
+    {
+      "task_id": "CU-0006",
+      "priority": "P0",
+      "status": "已做磁盘修复（纯新增1文件），待游戏内验证",
+      "title": "用 42502-6-1797070287.sv 联机读档：消误报 + 定位回档中止",
+      "context": "【磁盘验证】目标存档位 ZIP 内 9 文件与 mp_save 逐字节一致，存档完好已就位；sidecar 1797070287602=2026-12-12 18:11:27 与截图吻合。【源码确认】红字=CuSaveManager 预览写死读根目录 save.sv（不存在）；按钮 interactable 只看 hasSave 仍可点；回档磁盘还原成功但 TriggerHostReload 因 PlayerCamera.main 为空 AbortPendingRestore 中止；读取本存档位按钮在 isCurrent 时不绘制。联机读档走 mp_save（日志 953/972 坐实），与根目录无关。根目录 save.sv 于 12-13 01:29 后被搬走，mp_save 自 18:11 未变。",
+      "deliverable": "2026-12-13-1230-存档可用性修复与联机读档指引.txt",
+      "changes": "纯新增 persistentDataPath/save.sv（6285B，取自目标存档位 ZIP 的 save.sv 条目，与 mp_save/save.sv 逐字节一致）；完整快照 17 条目备份至 backups/2026-12-13-1225-save-repair/（含 MANIFEST/ROLLBACK），backups/ 已加 .gitignore。未覆盖/删除/重命名任何现有文件。",
+      "next_step": "游戏内验证：主菜单红字是否消失、显示 Continue (12:04:39)+第7层图标；点继续探险能否进入 42502 联机局。若仍失败按 K40 二分 A/B 禁用 6 个 18:11 后更新 dll，优先 CpuOptimizationAdv(00:33) 与 RshLib(02:32)。回档应在已进入世界后触发，勿在主菜单点。"
     }
   ]
 }

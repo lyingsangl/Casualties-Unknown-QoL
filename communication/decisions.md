@@ -13,3 +13,4 @@
 新增决策请追加一行，并注明依据是 `【源码确认】` 还是 `【游戏验证】`。
 | 2026-12-13 | 「多线程 8 倍」推测不成立；不直接立项 CUTrueMultithreading，先做 CU-0001 只读可行性盘点 | 【源码确认】SpiderHandler 满是 Unity API、选点几乎无计算量、生成已是协程分帧；【游戏验证】npcperf 决策 0~2ms、探针三项合计约 133ms/s、物理降幅 68% > 脚本 51% |
 | 2026-12-13 | 「存档已损坏」红字是 UI 误报，不改存档、不追 mod 性能方向 | 【源码确认】CuSaveManager.ResolveContinueLabelText 按钮标签 + Together 的 HasSave MP 重定向路径不一致；【磁盘验证】7 个 .sv 全部 gzip+JSON 可解析；【排除】NPC mod 与最近 48h 各 mod 均不参与 |
+| 2026-12-13 | 存档未损坏；只做纯新增根目录 save.sv 消 UI 误报，不动 mp_save 与 211 个存档位、不改第三方 mod | 【磁盘验证】42502-6-1797070287.sv 的 ZIP 内 9 文件与 mp_save 逐字节一致；【源码确认】红字为 TryReadVanillaSavePreview 写死根目录、回档中止为 PlayerCamera.main 为空；先备份 17 条目 + 一键回滚 |
