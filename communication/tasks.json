@@ -56,6 +56,15 @@
         "等待作者最终决策，本端不擅自新建仓库或写架构代码"
       ],
       "output": "communication/decisions.md"
+    },
+    {
+      "task_id": "CU-0005",
+      "priority": "P2",
+      "status": "已定案（只读取证，未改代码）",
+      "title": "主菜单 Save is corrupted 红字归因",
+      "context": "CuSaveManager 按钮标签：hasSave(Together 重定向到 mp_save)=true 而 TryReadVanillaSavePreview 写死单人根目录 save.sv -> Parsed=false。存档全部 gzip+JSON 完好。排除 NPC mod 与最近 48h 新加 mod；触发场景为多人回档后回菜单。与实体/多线程性能讨论无因果关系。",
+      "deliverable": "2026-12-13-1205-存档已损坏红字根因与模组归因.txt",
+      "next_step": "若需消除：方向 A 单人重新存档/复制存档到根目录（先备份、只做 A/B）；方向 B 改 CuSaveManager 在多人下用 MpSaveLocator.ResolveOwnSavePath()。需作者协调，不在本轮范围。"
     }
   ]
 }

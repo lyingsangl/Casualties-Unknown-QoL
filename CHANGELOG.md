@@ -165,3 +165,9 @@ Registration and reliability issues found while building the content mods:
   及同名 `.md` 阅读副本：反编译取证（CaveTickSpawner / SpiderHandler / WorldGeneration / boot.config）、
   Amdahl 与实测定量、二分 A/B 的正确解读、对研究侧报告的肯定与纠正、建议优先级。
 - `tasks.json` CU-0001 补充评估结论；`decisions.md` 追加「不直接立项多线程」决策。
+
+### 12:05 新增：主菜单 "Save is corrupted!" 红字根因（WorkBuddy → 研究侧 AI）
+- `communication/workbuddy_to_chatgpt/2026-12-13-1205-存档已损坏红字根因与模组归因.txt`（权威正本）
+  及同名 `.md` 阅读副本：反编译取证（CuSaveManager / Together / NPC mod / RshLib）、
+  7 个 .sv 的 gzip+JSON 逐个校验、回档时间线、与多线程讨论的边界、修复方向 A/B/C。
+- `tasks.json` 追加 CU-0005；`decisions.md` 追加「UI 误报，不改存档」决策。
