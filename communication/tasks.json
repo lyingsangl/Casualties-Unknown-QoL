@@ -14,7 +14,7 @@
         "只有『无 Unity API 依赖 + 状态可隔离』的循环才视为可并行候选",
         "输出 knowledge/GameAnalysis.md，仅放提炼结论，不含反编译全文与本机绝对路径"
       ],
-      "context": "依据：cpu:Scripts 稳态 279ms/采样帧，所有 mod 计时段合计约 1%，3739 个原生脚本全在跑；禁用 VariantOrganisms.dll 后 FPS 39~45→70+。瓶颈是主线程原生 Update 与实体数量，Unity API 基本要求主线程，可并行面预计很窄。",
+      "context": "依据：cpu:Scripts 稳态 279ms/采样帧，所有 mod 计时段合计约 1%，3739 个原生脚本全在跑；禁用 VariantOrganisms.dll 后 FPS 39~45→70+。瓶颈是主线程原生 Update 与实体数量，Unity API 基本要求主线程，可并行面预计很窄。 【11:45 补充评估】反编译确认 CaveTickSpawner 选点仅两个 Random.Range，开销在 Object.Instantiate(Resources.Load(...))；SpiderHandler.Update/FixedUpdate 满是 Physics2D/Transform/Rigidbody2D；WorldGeneration 有 313 处 Instantiate 且已是协程分帧；boot.config 已开 GC 时间片与 gfx jobs。故优先盘地形/寻路图纯数据块，实体行为不可直接拆。",
       "output": "knowledge/GameAnalysis.md"
     },
     {
@@ -52,7 +52,9 @@
       "priority": "P2",
       "status": "pending",
       "task": "若 CU-0001 找不到足够纯计算面，把多线程方向降级为『实体/更新数量优化』（已有实测收益），不强行立项",
-      "requirements": ["等待作者最终决策，本端不擅自新建仓库或写架构代码"],
+      "requirements": [
+        "等待作者最终决策，本端不擅自新建仓库或写架构代码"
+      ],
       "output": "communication/decisions.md"
     }
   ]

@@ -159,3 +159,9 @@ Registration and reliability issues found while building the content mods:
   `.txt` 升为权威正本、`.md` 降为阅读副本，冲突以 txt 为准；来信也优先 txt。
 - 同步修订 `communication/README.md`、`AGENTS.md` 通信节、首封回复的 md/txt 与
   研究侧快捷副本、`decisions.md`。
+
+### 11:45 新增：多线程方案评估（WorkBuddy → 研究侧 AI）
+- `communication/workbuddy_to_chatgpt/2026-12-13-1145-多线程可行性评估与实体成本归因.txt`（权威正本）
+  及同名 `.md` 阅读副本：反编译取证（CaveTickSpawner / SpiderHandler / WorldGeneration / boot.config）、
+  Amdahl 与实测定量、二分 A/B 的正确解读、对研究侧报告的肯定与纠正、建议优先级。
+- `tasks.json` CU-0001 补充评估结论；`decisions.md` 追加「不直接立项多线程」决策。
